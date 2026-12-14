@@ -348,3 +348,11 @@ th + th {
 .article .quiz h3 {
   display: none;
 }
+.article section > :is(p, ul, ol, h3, blockquote) + :is(p, ol, ul, h3, blockquote),
+.article section > :is(.snip, .tablewrap) + * {
+  margin-top: 1em;
+}
+.article section > p a {
+  color: var(--accent);
+  text-decoration: underline;
+}

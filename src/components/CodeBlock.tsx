@@ -1,6 +1,5 @@
 import { memo } from 'react'
 import { Copy } from 'lucide-react'
-import type { Section } from '../data/course'
 import { useStudy } from '../state/study'
 const Highlight = memo(function Highlight({ src, lang }: { src: string; lang: string }) {
   const isShell = ['sh', 'bash', 'yaml', 'dockerfile', 'promql', 'nginx'].includes(lang)
@@ -36,7 +35,7 @@ async function copy(text: string) {
     }
   }
 }
-export function CodeBlock({ code }: { code: NonNullable<Section['code']> }) {
+export function CodeBlock({ code }: { code: { lang: string; filename: string; content: string } }) {
   const { toast } = useStudy()
   return (
     <div className="snip">

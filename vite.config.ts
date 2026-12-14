@@ -1,11 +1,36 @@
-import { defineConfig } from 'vite'
+import { resolve, sep } from 'node:path'
+import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { viteSingleFile } from 'vite-plugin-singlefile'
+import { loadCourse } from './scripts/course.ts'
 
-// One self-contained artifact works on Pages subpaths and directly over file://.
+// Compile the Markdown library at build time so Pages and offline readers need no file requests.
+function courseContent(): Plugin {
+  const folder = resolve('content')
+  const id = '\0virtual:course'
+  return {
+    name: 'course-content',
+    resolveId(source) {
+      if (source === 'virtual:course') return id
+    },
+    load(source) {
+      if (source !== id) return
+      return 'export default ' + JSON.stringify(loadCourse(folder))
+    },
+    configureServer(server) {
+      server.watcher.add(folder)
+      server.watcher.on('all', (_, file) => {
+        if (!file.startsWith(folder + sep) || !file.endsWith('.md')) return
+        const mod = server.moduleGraph.getModuleById(id)
+        if (mod) server.moduleGraph.invalidateModule(mod)
+        server.ws.send({ type: 'full-reload' })
+      })
+    },
+  }
+}
 export default defineConfig({
   root: 'src',
   base: './',
-  plugins: [react(), viteSingleFile()],
+  plugins: [courseContent(), react(), viteSingleFile()],
   build: { outDir: '../dist', emptyOutDir: true },
 })

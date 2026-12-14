@@ -11,12 +11,11 @@ import {
   List,
   type LucideIcon,
 } from 'lucide-react'
-import { modules, chapters, pad, readLink, moduleLink, type Chapter, type Section } from '../data/course'
+import { modules, chapters, pad, readLink, moduleLink, type Chapter } from '../data/course'
 import { useStudy } from '../state/study'
 import { Breadcrumbs, Footer, Tags } from '../components/ui'
-import { CodeBlock } from '../components/CodeBlock'
+import { Markdown } from '../components/Markdown'
 import { Quiz } from '../components/Quiz'
-import { Inline } from '../components/Inline'
 
 function jump(id: string) {
   document.getElementById(id)?.scrollIntoView({ block: 'start' })
@@ -56,9 +55,7 @@ function Checklist({ items }: { items: NonNullable<Chapter['checklist']> }) {
               if (e.target.checked && n + 1 === items.length) toast('已完成本节全部验收')
             }}
           />
-          <span>
-            <Inline text={t.text} />
-          </span>
+          <span>{t.text}</span>
         </label>
       ))}
     </>
@@ -82,54 +79,6 @@ function Notes({ id }: { id: string }) {
     </>
   )
 }
-function LessonSection({ section: s }: { section: Section }) {
-  return (
-    <>
-      <p>
-        <Inline text={s.content} />
-      </p>
-      {s.table && (
-        <div className="tablewrap" tabIndex={0}>
-          <table>
-            <thead>
-              <tr>
-                {s.table.headers.map((h, i) => (
-                  <th key={i}>
-                    <Inline text={h} />
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {s.table.rows.map((row, i) => (
-                <tr key={i}>
-                  {row.map((v, j) => (
-                    <td key={j}>
-                      <Inline text={v} />
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {s.code && <CodeBlock code={s.code} />}
-    </>
-  )
-}
-function Steps({ items, ordered = true }: { items: string[]; ordered?: boolean }) {
-  const Tag = ordered ? 'ol' : 'ul'
-  return (
-    <Tag>
-      {items.map((s, i) => (
-        <li key={i}>
-          <Inline text={s} />
-        </li>
-      ))}
-    </Tag>
-  )
-}
 interface Block {
   id: string
   title: string
@@ -139,34 +88,15 @@ interface Block {
 }
 function lessonBlocks(c: Chapter) {
   const m = modules[c.m]
-  const blocks: Block[] = []
-  if (c.requirements)
-    blocks.push({
-      id: 'needs',
-      title: '准备与目标',
-      style: 'hint',
-      icon: List,
-      body: <Steps items={c.requirements} />,
-    })
-  c.sections.forEach((s, i) =>
-    blocks.push({ id: 's' + i, title: s.heading, body: <LessonSection section={s} /> }),
-  )
-  if (c.pitfalls?.length)
-    blocks.push({
-      id: 'tips',
-      title: '容易忽略的细节',
-      style: 'hint',
-      icon: Info,
-      body: <Steps items={c.pitfalls} ordered={false} />,
-    })
-  if (c.experiment)
-    blocks.push({
-      id: 'lab',
-      title: c.experiment.title,
-      style: 'exercise',
-      icon: FlaskConical,
-      body: <Steps items={c.experiment.steps} />,
-    })
+  const blocks: Block[] = c.sections.map(({ heading, content }, i) => {
+    const body = <Markdown source={content} />
+    if (heading === '准备与目标') return { id: 'needs', title: heading, style: 'hint', icon: List, body }
+    if (heading === '容易忽略的细节')
+      return { id: 'tips', title: heading, style: 'hint', icon: Info, body }
+    if (heading.startsWith('实验：'))
+      return { id: 'lab' + i, title: heading.slice(3), style: 'exercise', icon: FlaskConical, body }
+    return { id: 's' + i, title: heading, body }
+  })
   if (c.checklist)
     blocks.push({
       id: 'checks',
@@ -261,9 +191,7 @@ export function Reader({ chapter: c }: { chapter: Chapter }) {
               </button>
             </div>
             <h1>{c.title}</h1>
-            <p className="lead">
-              <Inline text={c.summary} />
-            </p>
+            <p className="lead">{c.summary}</p>
             {blocks.map(({ id, title, body, style, icon: Icon }) => (
               <section key={id} id={id} className={style}>
                 <h2>

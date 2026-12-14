@@ -1,0 +1,88 @@
+---
+id: '0.2'
+title: 搭建本地依赖环境
+isMilestone: true
+milestoneBadge: 准备
+summary: 用 Docker Compose 按需启动数据库、缓存和消息队列。先做 API 的同学可以在进入数据库模块时再回来。
+---
+
+## 准备与目标
+
+1. 安装 Docker Compose 插件，确认 `docker compose version` 能输出版本信息。
+2. 将配置保存到 `deploy/docker/docker-compose.yml`。示例账号仅用于本地空数据环境。
+
+## 三项依赖，一份配置
+
+所有端口只绑定回环地址。先单独启动 PostgreSQL，再逐步加入 Redis 和 RabbitMQ。服务处于 running 只表示进程启动，需要再做一次功能检查。
+
+```yaml deploy/docker/docker-compose.yml
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: goticket-pg
+    environment:
+      POSTGRES_USER: goticket
+      POSTGRES_PASSWORD: secret123
+      POSTGRES_DB: goticket
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U goticket -d goticket"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: goticket-redis
+    command: redis-server --appendonly yes
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    container_name: goticket-mq
+    environment:
+      RABBITMQ_DEFAULT_USER: goticket
+      RABBITMQ_DEFAULT_PASS: secret123
+    volumes:
+      - mq_data:/var/lib/rabbitmq
+    hostname: goticket-mq
+    ports:
+      - "127.0.0.1:5672:5672"   # AMQP 协议端口
+      - "127.0.0.1:15672:15672" # Web 管理控制台
+
+volumes:
+  pg_data:
+  redis_data:
+  mq_data:
+```
+
+## 逐项验证依赖
+
+在项目根目录运行。没有安装 k6 时先完成服务启动，进入并发实验前补装即可。练习结束使用 `docker compose -f deploy/docker/docker-compose.yml stop` 暂停容器并保留数据。
+
+```sh 本机终端 · Bash
+export COMPOSE_FILE=deploy/docker/docker-compose.yml
+docker compose up -d postgres
+docker compose exec postgres pg_isready -U goticket
+docker compose up -d redis rabbitmq
+docker compose ps
+docker compose exec redis redis-cli PING
+docker compose exec rabbitmq rabbitmq-diagnostics -q ping
+k6 version
+```
+
+## 验收清单
+
+- [ ] Go 项目已初始化，go test ./... 通过。 <!-- id:c0_2_1 -->
+- [ ] PostgreSQL 可以连接，Redis 返回 PONG，RabbitMQ 诊断通过。 <!-- id:c0_2_2 -->
+- [ ] k6 version 能输出版本号，知道如何暂停本地环境。 <!-- id:c0_2_3 -->
+
+## 官方参考
+
+- [Docker · 启动与依赖](https://docs.docker.com/compose/how-tos/startup-order/)

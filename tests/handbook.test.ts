@@ -9,16 +9,16 @@ describe('课程与旧版链接', () => {
     expect(new Set(chapters.map((c) => c.id)).size).toBe(chapters.length)
     expect(new Set(allChecks.map((t) => t.id)).size).toBe(allChecks.length)
     for (const m of modules) {
-      const [, answers, correct] = m.quiz
-      expect(answers[correct]).toBeTruthy()
+      const { answers, correct } = m.quiz
+      expect(answers['ABC'.indexOf(correct)]).toBeTruthy()
       expect(m.chapters.length).toBeGreaterThan(0)
       expect(resolveRoute(moduleLink(m)).module).toBe(m)
     }
   })
   it('保留 v3 的入口、章节和模块编号', () => {
-    expect(modules).toHaveLength(12)
-    expect(chapters).toHaveLength(62)
-    expect(labs).toHaveLength(15)
+    expect(modules.length).toBeGreaterThanOrEqual(12)
+    expect(chapters.length).toBeGreaterThanOrEqual(62)
+    expect(labs.length).toBeGreaterThanOrEqual(15)
     expect(resolveRoute('#module/1').module?.title).toBe('Go 与工程基础')
     for (const c of chapters) expect(resolveRoute(readLink(c)).chapter).toBe(c)
     for (const hash of ['', '#read/__proto__', '#module/0', '#module/x', '#bad'])

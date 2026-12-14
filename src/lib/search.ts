@@ -21,10 +21,8 @@ const index = chapters.map((c) => ({
   content: normalize(
     [
       c.summary,
-      c.requirements,
-      c.sections.map((s) => [s.heading, s.content, s.code?.content, s.table?.rows, s.table?.headers]),
-      c.pitfalls,
-      c.experiment?.steps,
+      c.sections.map((s) => [s.heading, s.content]),
+      c.refs.map(([title]) => title),
       c.checklist?.map((s) => s.text),
     ].join(),
   ),

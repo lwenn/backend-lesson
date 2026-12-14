@@ -30,18 +30,55 @@ npm run dev
 | `src/index.html`、`src/main.tsx`、`src/App.tsx` | 开发入口、应用挂载和导航 |
 | `src/pages/` | 首页、模块目录、实战、学习记录与章节阅读 |
 | `src/components/` | 导航、搜索与备份弹窗、代码块、自测和通用控件 |
-| `src/data/modules/` | 按模块编号排列的课程 JSON |
+| `content/` | Markdown 课程、模块介绍和自测 |
+| `scripts/course.ts` | 解析 YAML 和 Markdown，校验元数据并提取验收项与参考链接 |
 | `src/data/course.ts` | 课程类型、索引和链接 |
 | `src/state/` | 学习进度、界面偏好、记录持久化与恢复 |
 | `src/lib/` | 哈希路由、检索与关键词别名 |
 | `src/styles/`、`src/assets/` | 主题、响应式样式与插图 |
 | `tests/`、`e2e/` | 单元测试和浏览器测试 |
 
-修改课程时请保留已有文件的编号、章节 ID 和验收项 ID，确保旧链接和记录继续有效。新增模块按顺序追加 JSON，构建时会自动读取。每个模块的 `quiz` 依次包含题目、选项、从零开始的正确答案序号和解析。正文支持行内代码、加粗和换行，代码示例使用 `sections[].code` 存储。增加课程时同步更新测试中的数量断言。
+## 用 Markdown 写课
+
+课程放在 [content/](content/) 中，按文件名排序。参考 [第一节](content/01-go/01-http.md) 和 [第一个实战](content/01-go/03-environment.md)。执行 `npm run dev` 后，保存 Markdown 会刷新页面。目录、全文检索和学习统计随课程内容更新。
+
+在已有模块目录中新增一篇 `04-example.md`，文件名用两位数字指定顺序。为每篇课分配唯一且稳定的字符串 `id`，例如 `'0.1'`。重命名文件或调整顺序时保留 ID，旧链接、笔记和进度才能继续使用。
+
+````markdown
+---
+id: health-check
+title: 验证服务是否可用
+summary: 用 curl 检查本地 Go 服务的响应。
+---
+
+## 发送请求
+
+启动本地服务后，检查 `/healthz` 的状态码。
+
+```sh 本机终端
+curl -i http://127.0.0.1:8080/healthz
+```
+
+## 验收清单
+
+- [ ] 确认状态码为 200。 <!-- id:health-check-status -->
+
+## 官方参考
+
+- [Go net/http](https://pkg.go.dev/net/http)
+````
+
+- 正文以 `##` 二级标题开头，每个二级标题对应一项目录。支持 GitHub 风格的表格、列表、链接和代码块。代码围栏的语言名后可写文件名或说明。
+- `准备与目标` 和 `容易忽略的细节` 显示为提示框，以 `实验：` 开头的小节显示为实验步骤。
+- 带有 `验收清单` 的课自动归为实战。每项独占一行，末尾注释保存全局唯一的验收 ID。移动或修改已有验收项时保留这个 ID。理论课省略整个清单。选修课在 YAML 中增加 `extra: true`。
+- `官方参考` 使用 Markdown 链接列表，每项一个 HTTP 或 HTTPS 链接。
+- 新模块在 `content/` 下按序追加目录，以 [模块说明](content/01-go/index.md) 为模板创建 `index.md`。正文是学习目标，YAML 中的 `quiz` 包含题目、三个选项、正确答案字母和解析。保留已有模块编号，确保旧模块链接有效。
+
+构建时会检查必填字段、重复 ID、验收项格式和参考链接。Markdown 正文由 React Markdown 和 remark-gfm 渲染，原始 HTML 不会执行。
 
 ## 发布到 GitHub Pages
 
-本仓库使用 **Settings → Pages → Deploy from a branch → main → / (root)**。根目录的 `index.html` 是构建产物，直接修改它会在下一次构建时被覆盖。请编辑 `src/` 并在提交前执行以下命令。
+本仓库使用 **Settings → Pages → Deploy from a branch → main → / (root)**。根目录的 `index.html` 是构建产物，直接修改它会在下一次构建时被覆盖。请编辑 `content/` 或 `src/` 并在提交前执行以下命令。
 
 ```sh
 npm test

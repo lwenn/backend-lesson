@@ -1,0 +1,223 @@
+{
+  "title": "容器与服务部署",
+  "summary": "Docker、Linux、Nginx 与 HTTPS",
+  "icon": "box",
+  "tone": "green",
+  "goal": "从容器进程、资源上限与镜像，到反向代理和 TLS 证书。",
+  "chapters": [
+    {
+      "id": "6.1",
+      "title": "容器底层原理",
+      "summary": "剥开 Docker 外壳，理解 Linux Namespace 隔离、Cgroups 资源限制与 UnionFS 联合文件系统。",
+      "sections": [
+        {
+          "heading": "容器不是虚拟机，而是受限的 Linux 进程",
+          "content": "虚拟机（VM）通过 Hypervisor 虚拟化整套硬件并运行独立 Guest OS，启动需数十秒、内存开销大。Docker 容器直接共享宿主机 Linux 内核，本质上是一个被三大内核技术包裹的普通进程：<br/>1. <strong>Namespace（命名空间）</strong>：实现视图隔离（PID 进程树、NET 独立网卡与端口、MNT 文件系统挂载点、UTS 主机名）。<br/>2. <strong>Cgroups（控制组）</strong>：限制进程可使用的物理资源上限（CPU 配额、内存上限，超限触发 OOM Killer）。<br/>3. <strong>UnionFS（联合文件系统，如 Overlay2）</strong>：实现镜像的分层只读存储与写时复制（Copy-on-Write），多个容器共享底层镜像层，极大节省磁盘。"
+        }
+      ],
+      "pitfalls": [
+        "容器内进程以 PID 1 运行，Linux 内核会忽略 PID 1 默认的 <code>SIGTERM</code> 信号处理。切勿用 Shell 字符串形式启动（如 <code>CMD \"app\"</code>），必须使用 Exec 数组形式（<code>CMD [\"/app\"]</code>）确保 Go 进程直接作为 PID 1 接收停机信号。"
+      ],
+      "refs": [
+        [
+          "Docker · 启动与依赖",
+          "https://docs.docker.com/compose/how-tos/startup-order/"
+        ]
+      ]
+    },
+    {
+      "id": "6.2",
+      "title": "Go 多阶段镜像构建",
+      "summary": "用多阶段构建隔离编译工具，从实际构建结果比较体积、运行身份和依赖。",
+      "sections": [
+        {
+          "heading": "Go 多阶段构建 Dockerfile",
+          "content": "以项目根目录为构建上下文。下面使用支持纯 Go 编译的依赖，关闭 CGO。学习时选择满足 go.mod 要求的构建镜像，提交 CI 前固定到团队验证过的版本及摘要。检查 .dockerignore，避免把密钥和测试数据送入构建上下文。",
+          "code": {
+            "lang": "dockerfile",
+            "filename": "Dockerfile",
+            "content": "# --- 第一阶段：编译阶段 ---\nFROM golang:alpine AS builder\nWORKDIR /src\n\n# 优先拷贝依赖文件，充分利用 Docker 层缓存\nCOPY go.mod go.sum ./\nRUN go mod download\n\nCOPY . .\n# 静态编译：关闭 CGO，去除调试符号表 (-s -w) 减小体积\nRUN CGO_ENABLED=0 GOOS=linux go build -ldflags=\"-s -w\" -o /out/server ./cmd/api\n\n# --- 第二阶段：极简安全运行阶段 ---\nFROM gcr.io/distroless/static-debian12:nonroot\nWORKDIR /app\nCOPY --from=builder /out/server /app/server\n\n# distroless:nonroot 默认以 UID 65532 运行，减少以 root 运行的风险\nUSER nonroot:nonroot\nEXPOSE 8080\nENTRYPOINT [\"/app/server\"]"
+          }
+        }
+      ],
+      "pitfalls": [
+        "如果使用 <code>FROM scratch</code>（完全空镜像），必须手动从 builder 阶段拷贝 <code>/etc/ssl/certs/ca-certificates.crt</code>，否则 Go 服务发起任何 HTTPS 请求都会报 <code>x509: certificate signed by unknown authority</code>。"
+      ],
+      "refs": [
+        [
+          "Docker · 启动与依赖",
+          "https://docs.docker.com/compose/how-tos/startup-order/"
+        ]
+      ]
+    },
+    {
+      "id": "6.3",
+      "title": "理解 Docker Compose",
+      "summary": "回头深入拆解开篇使用的 docker-compose.yml，理解容器网桥 DNS 解析、健康检查依赖与数据卷持久化机制。",
+      "sections": [
+        {
+          "heading": "完整开发环境编排模板",
+          "content": "Docker Compose 为所有服务创建独立网桥，容器间直接通过<strong>服务名</strong>作为域名通信（如 <code>postgres:5432</code>），并通过 <code>healthcheck</code> 确保数据库就绪后再启动业务服务。 这份独立示例在项目根目录运行，演示 API、数据库与缓存的启动依赖。先暂停开篇同端口容器，完整出票链路需合入 RabbitMQ、Relay 和 Worker。",
+          "code": {
+            "lang": "yaml",
+            "filename": "docker-compose.yml",
+            "content": "services:\n  api:\n    build: .\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    environment:\n      DATABASE_URL: \"postgres://goticket:secret123@postgres:5432/goticket?sslmode=disable\"\n      REDIS_ADDR: \"redis:6379\"\n    depends_on:\n      postgres:\n        condition: service_healthy\n      redis:\n        condition: service_started\n    restart: unless-stopped\n\n  postgres:\n    image: postgres:16-alpine\n    environment:\n      POSTGRES_USER: goticket\n      POSTGRES_PASSWORD: secret123\n      POSTGRES_DB: goticket\n    volumes:\n      - pg_data:/var/lib/postgresql/data\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U goticket -d goticket\"]\n      interval: 5s\n      timeout: 3s\n      retries: 5\n\n  redis:\n    image: redis:7-alpine\n    command: redis-server --appendonly yes\n    volumes:\n      - redis_data:/data\n\nvolumes:\n  pg_data:\n  redis_data:"
+          }
+        }
+      ],
+      "pitfalls": [
+        "数据库容器千万不要把 <code>5432:5432</code> 直接暴露到公网网卡，若需本机工具连接，应绑定到回环地址 <code>127.0.0.1:5432:5432</code>。"
+      ],
+      "refs": [
+        [
+          "Docker · 启动与依赖",
+          "https://docs.docker.com/compose/how-tos/startup-order/"
+        ]
+      ]
+    },
+    {
+      "id": "7.1",
+      "title": "Linux 运维与排错",
+      "summary": "掌握服务端高频排错命令（ss/lsof/tcpdump/top/df）、文件描述符调优以及 SSH 与安全组最小权限原则。",
+      "sections": [
+        {
+          "heading": "线上排错黄金命令集",
+          "content": "当线上服务响应变慢、端口冲突或连接异常时，需在 1 分钟内通过 Linux 原生工具定位瓶颈：",
+          "code": {
+            "lang": "bash",
+            "filename": "ops/troubleshoot.sh",
+            "content": "# 1. 查看端口监听与进程 PID（替代老旧的 netstat）\nss -tulpn | grep 8080\n\n# 2. 统计各 TCP 状态连接数（快速发现 TIME_WAIT / CLOSE_WAIT 异常）\nss -ant | awk '{print $1}' | sort | uniq -c | sort -rn\n\n# 3. 抓包排查 HTTP/TCP 通信细节（如确认是否丢包或被 RST）\nsudo tcpdump -i lo port 8080 -nn -c 20\n\n# 4. 检查磁盘空间（df）与 inode 耗尽（海量小文件导致磁盘有空间却写不进）\ndf -h && df -i\n\n# 5. 检查内存与 OOM Killer 击杀记录\nfree -m && dmesg -T | grep -i oom"
+          }
+        },
+        {
+          "heading": "访问权限与资源限制",
+          "content": "只在自己的实验主机检查。使用低权限用户和密钥登录，保留可用的恢复入口。只开放需要的服务，按进程实际 FD 用量和系统资源设置上限。"
+        }
+      ],
+      "pitfalls": [
+        "日志未配置轮转（<code>logrotate</code>）会写满根目录磁盘，导致数据库宕机且 SSH 无法登录。务必为所有落盘日志配置按大小/天数自动切割。"
+      ],
+      "refs": [
+        [
+          "Go · 诊断工具",
+          "https://go.dev/doc/diagnostics"
+        ]
+      ]
+    },
+    {
+      "id": "7.2",
+      "title": "Nginx 核心架构与负载均衡",
+      "summary": "编写生产级 Nginx 反向代理、七层负载均衡、连接池复用与 IP 限流配置。",
+      "sections": [
+        {
+          "heading": " Nginx 反向代理与限流配置",
+          "content": "Nginx 采用 Master-Worker 多进程 + epoll 事件驱动模型，作为公网流量入口负责 <strong>TLS 卸载、七层负载均衡、静态资源缓存与网关层 IP 限流</strong>。注意配置 <code>upstream keepalive</code> 复用 Nginx 到后端 Go 服务的长连接。",
+          "code": {
+            "lang": "nginx",
+            "filename": "/etc/nginx/conf.d/api.conf",
+            "content": "# 定义网关层 IP 限流区：单 IP 每秒 20 次请求，内存区 10MB\nlimit_req_zone $binary_remote_addr zone=api_limit:10m rate=20r/s;\n\nupstream go_backend {\n    least_conn; # 最少连接数负载均衡算法\n    server 10.0.1.11:8080 max_fails=3 fail_timeout=15s;\n    server 10.0.1.12:8080 max_fails=3 fail_timeout=15s;\n    keepalive 64; # 保持到后端的长连接池\n}\n\nserver {\n    listen 443 ssl http2;\n    server_name api.example.com;\n\n    ssl_certificate     /etc/letsencrypt/live/api.example.com/fullchain.pem;\n    ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;\n    ssl_protocols       TLSv1.2 TLSv1.3;\n\n    location /api/ {\n        limit_req zone=api_limit burst=40 nodelay;\n\n        proxy_pass http://go_backend;\n        proxy_http_version 1.1;\n        proxy_set_header Connection \"\"; # 配合 upstream keepalive 必配\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_connect_timeout 3s;\n        proxy_read_timeout 30s;\n    }\n}"
+          }
+        }
+      ],
+      "pitfalls": [
+        "显式配置 HTTP 版本与 Connection，确保适用于所用的 Nginx 版本。WebSocket 升级与普通 HTTP 请求需要不同的头部处理。"
+      ],
+      "refs": [
+        [
+          "TLS 1.3 · RFC 8446",
+          "https://www.rfc-editor.org/rfc/rfc8446"
+        ],
+        [
+          "ACME · 域名验证",
+          "https://letsencrypt.org/docs/challenge-types/"
+        ]
+      ]
+    },
+    {
+      "id": "7.3",
+      "title": "TLS 与证书签发",
+      "summary": "吃透 TLS 握手与证书链信任原理，实战 ACME 协议（Certbot/acme.sh）自动签发续期公网证书，以及 OpenSSL 自建私有 CA 实现服务间 mTLS。",
+      "sections": [
+        {
+          "heading": "TLS 握手与数字证书链原理",
+          "content": "客户端检验证书链、有效期和目标主机名。以常见的 TLS 1.3 握手为例，双方通过临时密钥交换派生会话密钥，服务器用证书关联的私钥证明身份。mTLS 还要求客户端提供证书并由服务端验证。"
+        },
+        {
+          "heading": "公网证书自动化签发（ACME 协议）",
+          "content": "在本机先用 localhost 练习，给证书写入 subjectAltName。只在 curl 命令里指定练习 CA。进阶可用自己控制的域名与 ACME 自动签发，HTTP-01 需要可达的验证路径，通配符通常用 DNS-01。",
+          "code": {
+            "lang": "bash",
+            "filename": "ops/cert_issue.sh",
+            "content": "# 独立练习目录；临时密钥不要提交到 Git\numask 077\nopenssl req -x509 -newkey rsa:2048 -days 7 -nodes \\\n  -keyout ca.key -out ca.crt -subj \"/CN=GoTicket-Lab-CA\" \\\n  -addext \"basicConstraints=critical,CA:TRUE\"\nopenssl req -newkey rsa:2048 -nodes -keyout server.key \\\n  -out server.csr -subj \"/CN=localhost\"\nprintf 'subjectAltName=DNS:localhost,IP:127.0.0.1\\nextendedKeyUsage=serverAuth\\n' > server.ext\nopenssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key \\\n  -CAcreateserial -out server.crt -days 5 -extfile server.ext\nopenssl verify -CAfile ca.crt -verify_hostname localhost server.crt"
+          }
+        }
+      ],
+      "pitfalls": [
+        "Nginx 配置 <code>ssl_certificate</code> 时必须填包含中间证书的完整链文件（<code>fullchain.pem</code>），若只填叶证书（<code>cert.pem</code>），部分移动端与 Go 客户端会因无法回溯根证书而校验失败。"
+      ],
+      "refs": [
+        [
+          "TLS 1.3 · RFC 8446",
+          "https://www.rfc-editor.org/rfc/rfc8446"
+        ],
+        [
+          "ACME · 域名验证",
+          "https://letsencrypt.org/docs/challenge-types/"
+        ]
+      ]
+    },
+    {
+      "id": "7.4",
+      "title": "打包镜像并接入 HTTPS",
+      "isMilestone": true,
+      "milestoneBadge": "实战 M6",
+      "summary": "把 GoTicket 服务打包成镜像，配置 Nginx 反向代理、WebSocket 升级与 TLS。",
+      "requirements": [
+        "为 API、Worker 和网关分别指定对应的 cmd 入口，构建非 root 镜像，记录体积与运行用户。",
+        "<strong>Nginx 反向代理与限流</strong>：配置 <code>/api/</code> 转发至 API 服务（开启 <code>upstream keepalive</code> 与 IP 限流），配置 <code>/ws</code> 转发至 WebSocket 网关（透传 <code>Upgrade</code> 与 <code>Connection</code> 头）。",
+        "本地使用上一节证书，把示例的域名替换为 localhost、证书和私钥路径改为实际路径，监听可改为 127.0.0.1:8443。拥有域名时再练习 ACME 续期。"
+      ],
+      "sections": [
+        {
+          "heading": "核心配置：Nginx API + WebSocket 代理配置",
+          "content": "在 Nginx 中同时代理普通 HTTP 接口与 WebSocket 长连接网关：",
+          "code": {
+            "lang": "nginx",
+            "filename": "deploy/nginx/goticket.conf",
+            "content": "limit_req_zone $binary_remote_addr zone=ticket_limit:10m rate=20r/s;\n\nupstream goticket_api {\n    server 127.0.0.1:8080;\n    keepalive 64;\n}\n\nupstream goticket_gw {\n    server 127.0.0.1:8081;\n}\n\nserver {\n    listen 443 ssl http2;\n    server_name ticket.example.com;\n\n    ssl_certificate     /etc/letsencrypt/live/ticket.example.com/fullchain.pem;\n    ssl_certificate_key /etc/letsencrypt/live/ticket.example.com/privkey.pem;\n    ssl_protocols       TLSv1.2 TLSv1.3;\n\n    location /api/ {\n        limit_req zone=ticket_limit burst=40 nodelay;\n        proxy_pass http://goticket_api;\n        proxy_http_version 1.1;\n        proxy_set_header Connection \"\";\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n    }\n\n    location /ws {\n        proxy_pass http://goticket_gw;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 120s;\n    }\n}"
+          }
+        }
+      ],
+      "checklist": [
+        {
+          "id": "c7_4_1",
+          "text": "三个入口可构建并能以非 root 用户运行。"
+        },
+        {
+          "id": "c7_4_2",
+          "text": "Nginx 代理、限流与 WebSocket 协议升级生效。"
+        },
+        {
+          "id": "c7_4_3",
+          "text": "通过指定练习 CA 访问 HTTPS 接口，验证证书主机名与推送连通性。"
+        }
+      ],
+      "refs": [
+        [
+          "Docker · 启动与依赖",
+          "https://docs.docker.com/compose/how-tos/startup-order/"
+        ]
+      ]
+    }
+  ],
+  "quiz": [
+    "Compose 的 API 容器内，怎样连接同一网络的 postgres 服务？",
+    [
+      "默认使用 127.0.0.1:5432",
+      "每次重启后复制容器 IP",
+      "使用服务名 postgres 和容器端口 5432"
+    ],
+    2,
+    "每个普通容器有自己的网络命名空间。Compose 网络可用服务名解析对端，访问容器内部端口。"
+  ]
+}

@@ -1,0 +1,155 @@
+{
+  "title": "自动化测试与 CI",
+  "summary": "接口测试、竞态检测与持续集成",
+  "icon": "flask",
+  "tone": "blue",
+  "goal": "把关键业务约束变成回归测试，并验证流水线能拦截错误提交。",
+  "chapters": [
+    {
+      "id": "tests",
+      "title": "从单元测试到接口回归",
+      "summary": "把库存约束、权限条件和返回码分别放在最便宜且能发现错误的测试里。",
+      "sections": [
+        {
+          "heading": "按失败影响选测试",
+          "content": "业务层可以替换仓库接口，SQL 约束与行锁需要真实事务。集成测试使用独立数据库和确定的种子数据。",
+          "table": {
+            "headers": [
+              "测试层次",
+              "练习输入",
+              "断言"
+            ],
+            "rows": [
+              [
+                "单元测试",
+                "数量为 0、负数或最后一张",
+                "错误分类与剩余库存"
+              ],
+              [
+                "HTTP 测试",
+                "缺令牌、无权限、重复请求",
+                "状态码和响应体"
+              ],
+              [
+                "集成测试",
+                "并发扣减或回滚",
+                "有效订单与库存守恒"
+              ],
+              [
+                "端到端",
+                "提交订单后重启 Worker",
+                "事件最终只产生一次出票"
+              ]
+            ]
+          }
+        },
+        {
+          "heading": "用 httptest 测真实路由",
+          "content": "把 Gin 入口中创建路由的部分提取成 <code>newRouter() http.Handler</code>，确保 main 和测试调用同一个构造函数。补一个 /missing 的 404 用例，再为登录接口增加失败场景。",
+          "code": {
+            "content": "package main\n\nimport (\n    \"net/http\"\n    \"net/http/httptest\"\n    \"testing\"\n)\n\nfunc TestHealth(t *testing.T) {\n    w := httptest.NewRecorder()\n    req := httptest.NewRequest(http.MethodGet, \"/healthz\", nil)\n    newRouter().ServeHTTP(w, req)\n    if w.Code != http.StatusOK {\n        t.Fatalf(\"status=%d body=%s\", w.Code, w.Body.String())\n    }\n}",
+            "filename": "cmd/api/main_test.go · 需要提取 newRouter",
+            "lang": "go"
+          }
+        }
+      ],
+      "refs": [
+        [
+          "Go · 编写测试",
+          "https://go.dev/doc/tutorial/add-a-test"
+        ],
+        [
+          "Go · 竞态检测",
+          "https://go.dev/doc/articles/race_detector"
+        ]
+      ]
+    },
+    {
+      "id": "ci",
+      "title": "持续集成与性能基线",
+      "summary": "让每次提交都能重跑基本检查，为后面的镜像发布准备可追溯的构建结果。",
+      "sections": [
+        {
+          "heading": "本地和 CI 共用一份脚本",
+          "content": "在 Linux 开发环境准备 Go、Git 和可供竞态检测器使用的 C 工具链。在 CI 的检出与 Go 安装步骤后运行 <code>sh scripts/check.sh</code>。",
+          "code": {
+            "content": "#!/bin/sh\nset -eu\ngo mod download\ngo mod verify\ngo vet ./...\ngo test -count=1 -shuffle=on -cover ./...\ngo test -race ./...\ngo build ./cmd/api",
+            "filename": "scripts/check.sh",
+            "lang": "sh"
+          }
+        },
+        {
+          "heading": "失败时要保留什么",
+          "content": "用提交 SHA 标记测试报告和镜像。在隔离环境额外跑数据库迁移与并发测试。合并前检查失败日志，通过后才生成不可变镜像并提交配置变更。不要让拉取请求直接取得生产集群凭证。"
+        },
+        {
+          "heading": "区分微基准和负载测试",
+          "content": "用 go test -bench=. -benchmem -count=5 对比同一函数的 CPU 与分配，再固定机器、数据量、预热、持续时间和并发，用 k6 测系统吞吐、P99 与错误率。记录改动前后数据，解释波动。"
+        }
+      ],
+      "pitfalls": [
+        "竞态检测只能覆盖实际执行过的路径，无法验证跨进程 SQL 事务是否正确。"
+      ],
+      "refs": [
+        [
+          "Go · 编写测试",
+          "https://go.dev/doc/tutorial/add-a-test"
+        ],
+        [
+          "Go · 竞态检测",
+          "https://go.dev/doc/articles/race_detector"
+        ]
+      ]
+    },
+    {
+      "id": "ci-lab",
+      "title": "让一次错误提交被自动拦住",
+      "summary": "验证 CI 能在上线前拦下最后一张票被误判售罄的改动。",
+      "sections": [
+        {
+          "heading": "建立可重复的流水线",
+          "content": "任选 CI 平台，让每个合并请求执行检查脚本。将数据库集成测试放在独立作业中，先启动专用数据库，再执行迁移、种子脚本和测试。"
+        },
+        {
+          "heading": "用失败验证检查有效",
+          "content": "在练习分支把 <code>qty &gt; e.Stock</code> 临时改成 <code>qty &gt;= e.Stock</code>。确认 TestReserve/last 失败，恢复代码后重新运行。记录提交号、失败输出和修复证据。"
+        }
+      ],
+      "isMilestone": true,
+      "checklist": [
+        {
+          "id": "cci-lab_1",
+          "text": "同一脚本在本机与 CI 均可执行。"
+        },
+        {
+          "id": "cci-lab_2",
+          "text": "错误分支触发了预期测试，并阻止后续构建。"
+        },
+        {
+          "id": "cci-lab_3",
+          "text": "修复后测试通过，保留日志与版本号。"
+        }
+      ],
+      "refs": [
+        [
+          "Go · 编写测试",
+          "https://go.dev/doc/tutorial/add-a-test"
+        ],
+        [
+          "Go · 竞态检测",
+          "https://go.dev/doc/articles/race_detector"
+        ]
+      ]
+    }
+  ],
+  "quiz": [
+    "go test -race 通过，能说明跨实例抢票不会超卖吗？",
+    [
+      "能，所有并发问题都被排除了",
+      "不能，还要验证真实数据库事务与库存守恒",
+      "能，只要把压测也放在单进程里"
+    ],
+    1,
+    "竞态检测器关注已执行路径中的内存访问。两个服务实例可以各自没有内存竞争，同时错误地更新共享数据库。"
+  ]
+}

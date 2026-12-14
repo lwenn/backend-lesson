@@ -1,0 +1,197 @@
+{
+  "title": "Go 与工程基础",
+  "summary": "Go 语法、单元测试与本地开发环境",
+  "icon": "terminal",
+  "tone": "green",
+  "goal": "写一个最小 HTTP 服务，为库存函数补上边界测试，再按需启动本地依赖。",
+  "chapters": [
+    {
+      "id": "0.1",
+      "title": "从第一个 HTTP 接口开始",
+      "summary": "GoTicket 是一个练习用的票务系统。先让它回答一次健康检查，之后再解决抢票时库存不够、订单重复和出票延迟的问题。",
+      "sections": [
+        {
+          "heading": "准备一个能运行的项目",
+          "content": "安装 Go 和 Git，在空目录执行下面的命令。示例使用 Bash，Windows 可用 WSL 或 Git Bash。已有 Go 项目可以跳过初始化。第一节只依赖 Go 标准库。",
+          "code": {
+            "content": "go version\nmkdir -p goticket/cmd/api\ncd goticket\ngit init\ngo mod init goticket",
+            "filename": "初始化项目",
+            "lang": "sh"
+          }
+        },
+        {
+          "heading": "写一个健康检查接口",
+          "content": "把代码保存到 <code>cmd/api/main.go</code>。处理函数只返回一段 JSON，先确认进程、端口和路由正常。后面的 Gin 实战会替换这个入口。",
+          "code": {
+            "content": "package main\n\nimport (\n    \"io\"\n    \"log\"\n    \"net/http\"\n    \"time\"\n)\n\nfunc main() {\n    mux := http.NewServeMux()\n    mux.HandleFunc(\"/healthz\", func(w http.ResponseWriter, r *http.Request) {\n        w.Header().Set(\"Content-Type\", \"application/json\")\n        io.WriteString(w, `{\"status\":\"ok\"}`)\n    })\n    srv := &http.Server{\n        Addr: \"127.0.0.1:8080\", Handler: mux,\n        ReadHeaderTimeout: 5 * time.Second,\n    }\n    log.Fatal(srv.ListenAndServe())\n}",
+            "filename": "cmd/api/main.go",
+            "lang": "go"
+          }
+        },
+        {
+          "heading": "验证第一次请求",
+          "content": "在仓库根目录启动服务。另开一个终端发请求，检查状态码、Content-Type 和响应体。把路径改成 <code>/missing</code>，观察 404。停止进程后再试一次，解释为什么这次连 HTTP 状态码都没有。",
+          "code": {
+            "content": "# 终端 A\ngo run ./cmd/api\n\n# 终端 B\ncurl -i http://127.0.0.1:8080/healthz\ncurl -i http://127.0.0.1:8080/missing",
+            "filename": "本地验证",
+            "lang": "sh"
+          }
+        },
+        {
+          "heading": "从一个入口开始，按需拆分进程",
+          "content": "先建 <code>cmd/api</code>，把 HTTP 解析、业务决策和持久化放在不同的包。学到异步出票时再加入 Worker 和推送网关。下面是项目演进后的参考布局。",
+          "code": {
+            "lang": "text",
+            "filename": "goticket/ · 参考布局",
+            "content": "goticket/\n├── cmd/\n│   ├── api/main.go            # HTTP API 服务入口\n│   ├── worker/main.go         # MQ 异步出票消费 Worker 入口\n│   └── gateway/main.go        # WebSocket 实时推送网关入口\n├── internal/\n│   ├── handler/               # HTTP 路由与参数校验 (Gin)\n│   ├── service/               # 核心业务逻辑（下单、鉴权、库存）\n│   ├── repository/            # PostgreSQL 与 Redis 数据访问 (pgx / go-redis)\n│   ├── middleware/            # JWT 鉴权、限流、幂等性、TraceID、Prometheus 指标\n│   └── model/                 # 数据模型与 DTO\n├── migrations/\n│   └── 001_init.sql           # 数据库版本化迁移脚本\n├── deploy/\n│   ├── docker/                # 多阶段 Dockerfile 与 docker-compose.yml\n│   ├── nginx/                 # 反向代理、限流与 HTTPS 证书配置\n│   ├── charts/                # Helm 模板与环境配置\n│   └── k8s/                   # Deployment, Service, Ingress, HPA YAML\n└── scripts/\n    └── loadtest.js            # k6 高并发压测脚本"
+          }
+        },
+        {
+          "heading": "怎么使用这份手册",
+          "content": "先走主线。每完成一个实战，把代码、命令和观测结果放进同一个 Git 提交。点页面顶部的「项目实战」可以按交付物复习。每节末尾都有笔记区，适合记录你测到的数据。",
+          "table": {
+            "headers": [
+              "进度",
+              "能独立完成的事",
+              "建议留存的证据"
+            ],
+            "rows": [
+              [
+                "第 1–2 模块",
+                "从空目录写出可测试的 HTTP 服务",
+                "一条 curl 记录和一个失败测试"
+              ],
+              [
+                "第 3–5 模块",
+                "控制并发库存、处理重复订单、隔离用户数据",
+                "库存对账 SQL 和权限测试"
+              ],
+              [
+                "第 6–8 模块",
+                "可靠出票、查询销售趋势、自动回归",
+                "重投记录、查询计划与测试结果"
+              ],
+              [
+                "第 9–12 模块",
+                "打包、定位慢请求、发布并回退版本",
+                "看板、Trace、部署记录和复盘"
+              ]
+            ]
+          }
+        }
+      ],
+      "pitfalls": [
+        "主线保留 PostgreSQL、Redis 和 RabbitMQ。MySQL 是数据库对照练习，Kafka 和 RocketMQ 用同一份事件做选修实验。ClickHouse 单独承担分析查询。可以按需启动，完成后关闭。"
+      ],
+      "refs": [
+        [
+          "Go · net/http",
+          "https://pkg.go.dev/net/http"
+        ]
+      ]
+    },
+    {
+      "id": "go",
+      "title": "Go 语言基础与第一个测试",
+      "summary": "用一条库存规则练习结构体、方法、指针、错误处理和测试。先在内存里把规则写清楚。",
+      "sections": [
+        {
+          "heading": "把库存约束写进方法",
+          "content": "新建目录 <code>internal/ticket</code>。用值接收者适合读取副本，修改原库存需要指针接收者。用可识别的错误区分无效数量与库存不足，便于在 HTTP 层映射为不同状态码。",
+          "code": {
+            "content": "package ticket\n\nimport \"errors\"\n\nvar ErrQuantity = errors.New(\"invalid quantity\")\nvar ErrSoldOut = errors.New(\"not enough stock\")\n\ntype Event struct{ Stock int }\n\nfunc (e *Event) Reserve(qty int) error {\n    if qty <= 0 { return ErrQuantity }\n    if qty > e.Stock { return ErrSoldOut }\n    e.Stock -= qty\n    return nil\n}",
+            "filename": "internal/ticket/event.go",
+            "lang": "go"
+          }
+        },
+        {
+          "heading": "表驱动测试",
+          "content": "在同一个包中创建测试文件。执行 <code>go test ./internal/ticket -v</code>。把大于改成大于等于，再运行一次，观察最后一张票为什么卖不出去。",
+          "code": {
+            "content": "package ticket\n\nimport (\n    \"errors\"\n    \"testing\"\n)\n\nfunc TestReserve(t *testing.T) {\n    for _, tc := range []struct{\n        name string\n        qty, left int\n        err error\n    }{\n        {\"last\", 1, 0, nil},\n        {\"invalid\", 0, 1, ErrQuantity},\n        {\"sold out\", 2, 1, ErrSoldOut},\n    } {\n        t.Run(tc.name, func(t *testing.T) {\n            e := Event{Stock: 1}\n            err := e.Reserve(tc.qty)\n            if !errors.Is(err, tc.err) || e.Stock != tc.left {\n                t.Fatalf(\"err=%v, stock=%d\", err, e.Stock)\n            }\n        })\n    }\n}",
+            "filename": "internal/ticket/event_test.go",
+            "lang": "go"
+          }
+        },
+        {
+          "heading": "把练习扩展成一批订单",
+          "content": "用 <code>[]int</code> 保存请求数量，用 <code>map[int]int</code> 汇总每场余票。将失败的请求记录到新的切片中。试着复制一个切片并修改元素，观察共享底层数组对测试数据的影响。"
+        }
+      ],
+      "pitfalls": [
+        "这段代码只处理串行请求。两个协程同时修改同一个 Event 会产生数据竞争。后续要分别处理进程内并发和跨实例事务。"
+      ],
+      "refs": [
+        [
+          "Go · 编写测试",
+          "https://go.dev/doc/tutorial/add-a-test"
+        ],
+        [
+          "Go · 竞态检测",
+          "https://go.dev/doc/articles/race_detector"
+        ]
+      ]
+    },
+    {
+      "id": "0.2",
+      "title": "搭建本地依赖环境",
+      "isMilestone": true,
+      "milestoneBadge": "准备",
+      "summary": "用 Docker Compose 按需启动数据库、缓存和消息队列。先做 API 的同学可以在进入数据库模块时再回来。",
+      "requirements": [
+        "安装 Docker Compose 插件，确认 <code>docker compose version</code> 能输出版本信息。",
+        "将配置保存到 <code>deploy/docker/docker-compose.yml</code>。示例账号仅用于本地空数据环境。"
+      ],
+      "sections": [
+        {
+          "heading": "三项依赖，一份配置",
+          "content": "所有端口只绑定回环地址。先单独启动 PostgreSQL，再逐步加入 Redis 和 RabbitMQ。服务处于 running 只表示进程启动，需要再做一次功能检查。",
+          "code": {
+            "lang": "yaml",
+            "filename": "deploy/docker/docker-compose.yml",
+            "content": "services:\n  postgres:\n    image: postgres:16-alpine\n    container_name: goticket-pg\n    environment:\n      POSTGRES_USER: goticket\n      POSTGRES_PASSWORD: secret123\n      POSTGRES_DB: goticket\n    ports:\n      - \"127.0.0.1:5432:5432\"\n    volumes:\n      - pg_data:/var/lib/postgresql/data\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U goticket -d goticket\"]\n      interval: 5s\n      timeout: 3s\n      retries: 5\n\n  redis:\n    image: redis:7-alpine\n    container_name: goticket-redis\n    command: redis-server --appendonly yes\n    ports:\n      - \"127.0.0.1:6379:6379\"\n    volumes:\n      - redis_data:/data\n\n  rabbitmq:\n    image: rabbitmq:4-management-alpine\n    container_name: goticket-mq\n    environment:\n      RABBITMQ_DEFAULT_USER: goticket\n      RABBITMQ_DEFAULT_PASS: secret123\n    volumes:\n      - mq_data:/var/lib/rabbitmq\n    hostname: goticket-mq\n    ports:\n      - \"127.0.0.1:5672:5672\"   # AMQP 协议端口\n      - \"127.0.0.1:15672:15672\" # Web 管理控制台\n\nvolumes:\n  pg_data:\n  redis_data:\n  mq_data:"
+          }
+        },
+        {
+          "heading": "逐项验证依赖",
+          "content": "在项目根目录运行。没有安装 k6 时先完成服务启动，进入并发实验前补装即可。练习结束使用 <code>docker compose -f deploy/docker/docker-compose.yml stop</code> 暂停容器并保留数据。",
+          "code": {
+            "content": "export COMPOSE_FILE=deploy/docker/docker-compose.yml\ndocker compose up -d postgres\ndocker compose exec postgres pg_isready -U goticket\ndocker compose up -d redis rabbitmq\ndocker compose ps\ndocker compose exec redis redis-cli PING\ndocker compose exec rabbitmq rabbitmq-diagnostics -q ping\nk6 version",
+            "filename": "本机终端 · Bash",
+            "lang": "sh"
+          }
+        }
+      ],
+      "checklist": [
+        {
+          "id": "c0_2_1",
+          "text": "Go 项目已初始化，go test ./... 通过。"
+        },
+        {
+          "id": "c0_2_2",
+          "text": "PostgreSQL 可以连接，Redis 返回 PONG，RabbitMQ 诊断通过。"
+        },
+        {
+          "id": "c0_2_3",
+          "text": "k6 version 能输出版本号，知道如何暂停本地环境。"
+        }
+      ],
+      "refs": [
+        [
+          "Docker · 启动与依赖",
+          "https://docs.docker.com/compose/how-tos/startup-order/"
+        ]
+      ]
+    }
+  ],
+  "quiz": [
+    "停止 Go 进程后，curl 报连接失败。为什么访问不存在的路径却能收到 404？",
+    [
+      "404 是由 TCP 协议直接返回的",
+      "404 表示已有 HTTP 服务处理了这次请求",
+      "两者都表明服务进程没有启动"
+    ],
+    1,
+    "连接失败可能发生在建立 TCP 连接时。404 是 HTTP 响应，说明已有服务接收请求，但没有找到目标资源。"
+  ]
+}

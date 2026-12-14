@@ -1,0 +1,189 @@
+{
+  "title": "Helm 与 GitOps 交付",
+  "summary": "Helm Chart、Argo CD 与版本回退",
+  "icon": "git",
+  "tone": "purple",
+  "goal": "用同一套模板管理多环境，提交镜像变更，演练一次发布和回退。",
+  "chapters": [
+    {
+      "id": "helm",
+      "title": "Helm Chart 与环境配置",
+      "summary": "把前面验证过的资源打包成 Chart，使用不同的 values 在本机与测试集群复用。",
+      "sections": [
+        {
+          "heading": "建立最小 Chart",
+          "content": "创建 <code>deploy/charts/goticket/templates</code>，把下方两个文件放在 goticket 目录。Chart 的 version 管包版本，应用镜像由 values 选择。",
+          "code": {
+            "content": "apiVersion: v2\nname: goticket\ndescription: GoTicket API\nversion: 0.1.0\ntype: application",
+            "filename": "Chart.yaml",
+            "lang": "yaml"
+          }
+        },
+        {
+          "heading": "分离默认值和环境覆盖",
+          "content": "先创建 values.yaml，再在同目录创建内容为 <code>replicas: 2</code> 的 values-lab.yaml。镜像使用前面加载到 kind 的版本，应用须实现两个探针路径。",
+          "code": {
+            "content": "replicas: 1\nimage:\n  repository: goticket-api\n  tag: lab-v1\nport: 8080",
+            "filename": "values.yaml",
+            "lang": "yaml"
+          }
+        },
+        {
+          "heading": "把部署和服务放进同一个模板",
+          "content": "按 Release 名生成资源名和选择器。若启用 HPA，模板中应按条件省略 replicas。练习 Chart 只部署 API，Worker、配置与密钥引用由你添加。",
+          "code": {
+            "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {{ .Release.Name }}-api\nspec:\n  replicas: {{ .Values.replicas }}\n  selector:\n    matchLabels:\n      app: {{ .Release.Name }}-api\n  template:\n    metadata:\n      labels:\n        app: {{ .Release.Name }}-api\n    spec:\n      containers:\n        - name: api\n          image: {{ printf \"%s:%s\" .Values.image.repository .Values.image.tag | quote }}\n          ports:\n            - name: http\n              containerPort: {{ .Values.port }}\n          readinessProbe:\n            httpGet: { path: /readyz, port: http }\n          livenessProbe:\n            httpGet: { path: /healthz, port: http }\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {{ .Release.Name }}-svc\nspec:\n  selector:\n    app: {{ .Release.Name }}-api\n  ports:\n    - port: 80\n      targetPort: http",
+            "filename": "templates/api.yaml",
+            "lang": "yaml"
+          }
+        },
+        {
+          "heading": "先渲染，后安装",
+          "content": "所有命令从仓库根目录执行。下面是手动 Helm 练习，使用单独命名空间。第二次升级后查看历史，在测试环境用 helm rollback 回到上一版本。",
+          "code": {
+            "content": "chart=deploy/charts/goticket\nhelm lint \"$chart\"\nhelm template demo \"$chart\" -f \"$chart/values-lab.yaml\" > /tmp/goticket.yaml\nhelm upgrade --install demo \"$chart\" -n helm-lab --create-namespace \\\n  -f \"$chart/values-lab.yaml\" --wait\nhelm history demo -n helm-lab",
+            "filename": "Helm · 本地集群",
+            "lang": "sh"
+          }
+        }
+      ],
+      "pitfalls": [
+        "模板渲染成功无法验证镜像能否拉取、依赖能否连接。对照 kubectl describe、容器日志和探针检查运行状态。"
+      ],
+      "refs": [
+        [
+          "Helm · 模板入门",
+          "https://helm.sh/docs/chart_template_guide/getting_started/"
+        ],
+        [
+          "helm template",
+          "https://helm.sh/docs/helm/helm_template/"
+        ]
+      ]
+    },
+    {
+      "id": "argo",
+      "title": "Argo CD 与 GitOps 同步",
+      "summary": "把配置仓库当作期望状态。CI 负责测试和构建，Argo CD 负责比较、同步和报告健康状态。",
+      "sections": [
+        {
+          "heading": "声明一个可审查的 Application",
+          "content": "先在测试集群安装 Argo CD，创建或选择仅允许测试仓库与目标命名空间的 AppProject。用实际 Git URL 替换占位符，确保 Chart 已提交到 main、控制器有读取权限，目标命名空间 goticket-lab 已创建。",
+          "code": {
+            "content": "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: goticket-lab\n  namespace: argocd\nspec:\n  project: goticket-lab\n  source:\n    repoURL: https://example.com/your-team/goticket.git\n    targetRevision: main\n    path: deploy/charts/goticket\n    helm:\n      valueFiles:\n        - values-lab.yaml\n  destination:\n    server: https://kubernetes.default.svc\n    namespace: goticket-lab",
+            "filename": "deploy/argocd/application.yaml",
+            "lang": "yaml"
+          }
+        },
+        {
+          "heading": "先手动同步",
+          "content": "在测试环境应用清单后，检查 Diff。Argo CD 用 Helm 渲染资源，由控制器负责同步。Synced 表示配置符合期望，Healthy 表示健康检查通过。配置一致时容器仍可能启动失败。",
+          "code": {
+            "content": "kubectl apply -f deploy/argocd/application.yaml\n# 以下命令要求 argocd CLI 已连接到你的测试实例\nargocd app get goticket-lab\nargocd app diff goticket-lab\nargocd app sync goticket-lab\nargocd app wait goticket-lab --sync --health --timeout 180",
+            "filename": "Argo CD · 手动同步",
+            "lang": "sh"
+          }
+        },
+        {
+          "heading": "再评估自动同步",
+          "content": "需要实验自动同步时，合并下面字段到 Application 的 spec。selfHeal 控制集群内手动漂移的纠正，prune 控制 Git 中删除资源后的清理。先保持两项关闭，理解差异后再在专用环境开启。",
+          "code": {
+            "content": "spec:\n  syncPolicy:\n    automated:\n      enabled: true\n      selfHeal: false\n      prune: false",
+            "filename": "Application · 可选片段",
+            "lang": "yaml"
+          }
+        }
+      ],
+      "pitfalls": [
+        "同一组资源使用一个发布控制者。GitOps 回退时把 Git 中镜像版本恢复到已验证值，再同步。单独回退集群可能被后续同步覆盖。"
+      ],
+      "refs": [
+        [
+          "Argo CD · Application",
+          "https://argo-cd.readthedocs.io/en/stable/user-guide/application-specification/"
+        ],
+        [
+          "自动同步",
+          "https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/"
+        ],
+        [
+          "Helm 集成",
+          "https://argo-cd.readthedocs.io/en/stable/user-guide/helm/"
+        ]
+      ]
+    },
+    {
+      "id": "delivery",
+      "title": "从一次提交到发布与回退",
+      "summary": "完成 GoTicket 的最后一次演练，把代码、镜像、配置和运行证据串起来。",
+      "sections": [
+        {
+          "heading": "准备两次可区分的构建",
+          "content": "在 /version 或响应头中暴露构建标识。先部署 lab-v1，再构建 lab-v2 并加载到 kind 或推入可访问的镜像仓库。只修改环境配置中的 image.tag。CI 先验证测试和 Chart 渲染。"
+        },
+        {
+          "heading": "完成一次可追溯的发布",
+          "content": "合并配置提交后核对 Argo CD 的目标修订与资源差异，等待同步和健康通过。调用订单接口确认业务路径正常，同时比较新旧版本延迟与错误率。"
+        },
+        {
+          "heading": "用证据完成复盘",
+          "content": "写一页 README，说明如何本地运行、每个组件负责什么、如何复现最后一张票争用、如何查到一条慢请求，以及哪个 Git 提交恢复了服务。附上你的执行数据和未解决的问题。"
+        }
+      ],
+      "pitfalls": [
+        "镜像回退不会撤销数据库迁移。新增列、兼容双读写、回填、切换和移除旧字段应分阶段演练。"
+      ],
+      "experiment": {
+        "title": "在个人测试环境模拟一次失败发布",
+        "steps": [
+          "将镜像改成一个不存在的实验标签，观察同步状态、Pod 事件和就绪副本数。",
+          "在配置仓库还原这次变更。检查 Diff，手动同步或等待自动同步。",
+          "验证应用版本、健康检查与一次真实测试下单，记录恢复耗时。"
+        ]
+      },
+      "isMilestone": true,
+      "checklist": [
+        {
+          "id": "cdelivery_1",
+          "text": "CI 测试报告、镜像标签和 Git 修订可相互对应。"
+        },
+        {
+          "id": "cdelivery_2",
+          "text": "两套 values 渲染差异符合预期，发布后探针和业务接口均成功。"
+        },
+        {
+          "id": "cdelivery_3",
+          "text": "保留一次失败与恢复的时间线，解释 Synced 与 Healthy 的区别。"
+        },
+        {
+          "id": "cdelivery_4",
+          "text": "README 写明运行方法、架构、对账、告警和恢复步骤。"
+        }
+      ],
+      "refs": [
+        [
+          "Argo CD · Application",
+          "https://argo-cd.readthedocs.io/en/stable/user-guide/application-specification/"
+        ],
+        [
+          "自动同步",
+          "https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/"
+        ],
+        [
+          "Helm 集成",
+          "https://argo-cd.readthedocs.io/en/stable/user-guide/helm/"
+        ]
+      ]
+    }
+  ],
+  "quiz": [
+    "Argo CD 显示 Synced，Pod 却拉不到镜像，这两个现象能同时成立吗？",
+    [
+      "不能，同步通过就意味着应用健康",
+      "只能是看板刷新慢",
+      "可以，资源声明一致与运行健康需要分别检查"
+    ],
+    2,
+    "查看 Deployment 健康状态、Pod 事件和镜像引用。恢复时还原 Git 中的版本，再验证业务请求。"
+  ]
+}

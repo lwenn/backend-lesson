@@ -1,0 +1,2 @@
+# Preserve original whitespace in the embedded course examples.
+/index.html linguist-generated=true whitespace=-blank-at-eol

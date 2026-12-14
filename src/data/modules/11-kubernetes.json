@@ -1,0 +1,203 @@
+{
+  "title": "Kubernetes 编排",
+  "summary": "工作负载、服务发现与弹性伸缩",
+  "icon": "kube",
+  "tone": "blue",
+  "goal": "把 Go 服务部署到本地集群，用持续流量检验探针和滚动发布。",
+  "chapters": [
+    {
+      "id": "8.1",
+      "title": "Kubernetes 控制面与工作负载",
+      "summary": "掌握 Control Plane 与 Worker Node 架构，编写生产级 Deployment 与 Service YAML 清单。",
+      "sections": [
+        {
+          "heading": "Control Plane 与 Worker Node 协作机制",
+          "content": "Kubernetes 是声明式容器编排系统：你只需在 YAML 中声明“期望保持 3 个副本”，控制平面会持续将实际状态向期望状态收敛。<strong>Control Plane</strong> 包含 <code>API Server</code>（唯一入口）、<code>etcd</code>（分布式键值存储，保存集群状态）、<code>Scheduler</code>（调度 Pod 到合适节点）、<code>Controller Manager</code>（维持副本数与自愈）。<strong>Worker Node</strong> 上运行 <code>kubelet</code>（执行创建/监控 Pod）与 <code>kube-proxy</code>（维护 Service 流量转发规则）。",
+          "code": {
+            "lang": "yaml",
+            "filename": "k8s/deployment-service.yaml",
+            "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: goticket-api\nspec:\n  replicas: 3\n  strategy:\n    type: RollingUpdate\n    rollingUpdate:\n      maxUnavailable: 0 # 滚动发布期间保证可用副本不低于 3\n      maxSurge: 1\n  selector:\n    matchLabels:\n      app: goticket-api\n  template:\n    metadata:\n      labels:\n        app: goticket-api\n    spec:\n      containers:\n        - name: server\n          image: goticket-api:lab-v1\n          ports:\n            - containerPort: 8080\n          resources:\n            requests:\n              cpu: \"250m\"\n              memory: \"128Mi\"\n            limits:\n              cpu: \"1000m\"\n              memory: \"512Mi\"\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: goticket-api-svc\nspec:\n  selector:\n    app: goticket-api\n  ports:\n    - port: 80\n      targetPort: 8080"
+          }
+        },
+        {
+          "heading": "在本地集群里跑第一份清单",
+          "content": "选择 kind 或已有的个人测试集群。下面使用新建的 kind 集群，项目根目录已有 Dockerfile。确保使用配置好的镜像与依赖。Service 用标签选择 Pod，若端口不可达，先核对 selector 与 EndpointSlice。",
+          "code": {
+            "content": "kind create cluster --name goticket\nkubectl config current-context\ndocker build -t goticket-api:lab-v1 .\nkind load docker-image goticket-api:lab-v1 --name goticket\nkubectl apply -f k8s/deployment-service.yaml\nkubectl rollout status deployment/goticket-api\nkubectl get pods,svc,endpointslices\nkubectl port-forward svc/goticket-api-svc 18080:80",
+            "filename": "本地 kind 集群",
+            "lang": "sh"
+          }
+        }
+      ],
+      "pitfalls": [
+        "示例采用本地实验标签。交付时固定不可变镜像摘要，核对 kubectl 上下文和命名空间。kube-proxy 的能力也可能由网络插件提供。"
+      ],
+      "refs": [
+        [
+          "Kubernetes · Deployment",
+          "https://kubernetes.io/zh-cn/docs/concepts/workloads/controllers/deployment/"
+        ],
+        [
+          "Pod 生命周期",
+          "https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/"
+        ]
+      ]
+    },
+    {
+      "id": "8.2",
+      "title": "入口路由与自动证书",
+      "summary": "通过 Ingress Controller 管理七层域名路由，并集成 cert-manager 实现集群内全自动签发与续期 HTTPS 证书。",
+      "sections": [
+        {
+          "heading": "Ingress 与 cert-manager 自动化 HTTPS",
+          "content": "Service 通过一组端点提供稳定访问入口。Ingress 需要集群中有处理相应 IngressClass 的控制器。下例要预先安装 cert-manager 并配置 Staging ClusterIssuer，域名和 ingressClassName 按自己环境替换。新项目也可用 Gateway API 的 Gateway 与 HTTPRoute 进行配置。",
+          "code": {
+            "lang": "yaml",
+            "filename": "k8s/ingress-tls.yaml",
+            "content": "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: goticket-api-ingress\n  annotations:\n    cert-manager.io/cluster-issuer: \"letsencrypt-staging\" # 自动触发证书签发与续期\nspec:\n  ingressClassName: nginx\n  tls:\n    - hosts:\n        - api.example.com\n      secretName: goticket-api-tls-secret\n  rules:\n    - host: api.example.com\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: goticket-api-svc\n                port:\n                  number: 80"
+          }
+        }
+      ],
+      "pitfalls": [
+        "没有公网域名时，先用 port-forward 验证服务与路径路由。测试证书不会被浏览器默认信任。正式签发前再验证 DNS 与挑战流程。"
+      ],
+      "refs": [
+        [
+          "Kubernetes · Ingress",
+          "https://kubernetes.io/docs/concepts/services-networking/ingress/"
+        ]
+      ]
+    },
+    {
+      "id": "8.3",
+      "title": "配置管理与优雅生命周期",
+      "summary": "配置管理、探针与 Go 进程退出。分清容器是否活着、能否接流量和是否完成启动。",
+      "sections": [
+        {
+          "heading": "三大探针与 Go 优雅停机（Graceful Shutdown）",
+          "content": "startupProbe 成功后再启用其他探针。readiness 失败通常让 Pod 暂停接收新流量，liveness 连续失败达到阈值会触发容器重启。终止时端点更新和进程退出可能并行。用 SIGTERM 触发 Shutdown，明确停止接流量与等待请求的时间预算。",
+          "code": {
+            "lang": "go",
+            "filename": "独立演示 · graceful/main.go",
+            "content": "package main\n\nimport (\n\t\"context\"\n\t\"log/slog\"\n\t\"net/http\"\n\t\"os\"\n\t\"os/signal\"\n\t\"syscall\"\n\t\"sync/atomic\"\n\t\"time\"\n)\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"/healthz\", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })\n\n\tvar ready atomic.Bool\n    ready.Store(true)\n    mux.HandleFunc(\"/readyz\", func(w http.ResponseWriter, r *http.Request) {\n        if !ready.Load() { w.WriteHeader(http.StatusServiceUnavailable); return }\n        w.WriteHeader(http.StatusOK)\n    })\n    srv := &http.Server{Addr: \":8080\", Handler: mux, ReadHeaderTimeout: 5*time.Second}\n\n\tgo func() {\n\t\tif err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {\n\t\t\tslog.Error(\"server crashed\", \"err\", err)\n\t\t\tos.Exit(1)\n\t\t}\n\t}()\n\n\t// 阻塞等待 K8s 发送的 SIGTERM 或本地 Ctrl+C (SIGINT)\n\tquit := make(chan os.Signal, 1)\n\tsignal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)\n\t<-quit\n    ready.Store(false)\n\n\tslog.Info(\"shutting down gracefully...\")\n\tctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)\n\tdefer cancel()\n\n\t// 停止接收新连接，等待已有请求处理完毕，再关闭数据库连接池\n\tif err := srv.Shutdown(ctx); err != nil {\n\t\tslog.Error(\"forced shutdown\", \"err\", err)\n\t}\n}"
+          }
+        },
+        {
+          "heading": "ConfigMap 与 Secret",
+          "content": "把日志等级、队列名放进 ConfigMap，凭据交给受限 Secret 或外部保管服务。Base64 只是编码。配置最小读取权限，不把明文写进 Git。环境变量形式的配置要通过新进程加载，挂载文件变更还需要应用支持热加载。"
+        }
+      ],
+      "pitfalls": [
+        "<strong>千万不要在 <code>livenessProbe</code> 里检查数据库或 Redis 连通性</strong>！否则数据库短暂抖动会导致 K8s 同时重启你所有的后端 Pod，引发雪崩。依赖检查只应放在 <code>readinessProbe</code> 中。"
+      ],
+      "refs": [
+        [
+          "Kubernetes · 探针",
+          "https://kubernetes.io/docs/concepts/workloads/pods/probes/"
+        ],
+        [
+          "Kubernetes · Secret",
+          "https://kubernetes.io/docs/concepts/configuration/secret/"
+        ]
+      ]
+    },
+    {
+      "id": "8.4",
+      "title": "弹性伸缩与发布管理",
+      "summary": "配置 HPA 水平自动扩缩容，理解 Helm Chart 应用打包与 GitOps 自动化发布流水线。",
+      "sections": [
+        {
+          "heading": "HPA 自动扩缩容实战",
+          "content": "配置 <strong>HPA（HorizontalPodAutoscaler）</strong>后，K8s 会根据 Pod 的 CPU/内存利用率或自定义 QPS 指标自动增减副本数，轻松扛住突发流量并在低谷期自动缩容节省云成本。",
+          "code": {
+            "lang": "yaml",
+            "filename": "k8s/hpa.yaml",
+            "content": "apiVersion: autoscaling/v2\nkind: HorizontalPodAutoscaler\nmetadata:\n  name: goticket-api-hpa\nspec:\n  scaleTargetRef:\n    apiVersion: apps/v1\n    kind: Deployment\n    name: goticket-api\n  minReplicas: 2\n  maxReplicas: 20\n  metrics:\n    - type: Resource\n      resource:\n        name: cpu\n        target:\n          type: Utilization\n          averageUtilization: 70 # 平均 CPU 超过 70% 自动扩容"
+          }
+        },
+        {
+          "heading": "把扩缩容和发布分开管理",
+          "content": "持续交付分为自动测试、构建镜像、提交声明式配置和集群同步。用下面的 HPA 时先安装指标服务并配置 CPU requests。避免在每次同步时覆盖 HPA 管理的 replicas。"
+        }
+      ],
+      "pitfalls": [
+        "配置 HPA 前必须先在 Deployment 中设置 <code>resources.requests.cpu</code>，否则 HPA 无法计算 CPU 利用率百分比。"
+      ],
+      "refs": [
+        [
+          "Kubernetes · HPA",
+          "https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/"
+        ]
+      ]
+    },
+    {
+      "id": "9.4",
+      "title": "用持续流量检验滚动更新",
+      "isMilestone": true,
+      "milestoneBadge": "实战 M7",
+      "summary": "让多个副本在接收请求的同时分批更新，实测错误率与延迟，检查异常时是否能恢复。",
+      "requirements": [
+        "将上节的 /readyz、/healthz 和 Shutdown 逻辑合入实际 API。确保两个版本都能连接到测试依赖。",
+        "沿用 goticket-api-svc 服务。实验时使用独立命名空间或确认没有 HPA 接管副本数。",
+        "在测试集群内通过 Service 发请求，避免把流量固定到单个 Pod。Prometheus 抓取配置需匹配实际服务发现机制。"
+      ],
+      "sections": [
+        {
+          "heading": "配置滚动策略与终止宽限期",
+          "content": "先加载测试镜像。此示例的终止宽限期为 35 秒，应用等待上限为 20 秒。使用支持 sleep 生命周期动作的 Kubernetes 版本，不依赖镜像中存在 shell。若不支持，可移除 lifecycle，在应用中实现有界排空。",
+          "code": {
+            "lang": "yaml",
+            "filename": "deploy/k8s/api-deployment.yaml",
+            "content": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: goticket-api\nspec:\n  replicas: 2\n  strategy:\n    type: RollingUpdate\n    rollingUpdate:\n      maxUnavailable: 0\n      maxSurge: 1\n  selector:\n    matchLabels:\n      app: goticket-api\n  template:\n    metadata:\n      labels:\n        app: goticket-api\n      annotations:\n        prometheus.io/scrape: \"true\"\n        prometheus.io/port: \"8080\"\n        prometheus.io/path: \"/metrics\"\n    spec:\n      terminationGracePeriodSeconds: 35\n      containers:\n        - name: api\n          image: goticket-api:lab-v1\n          ports:\n            - containerPort: 8080\n          readinessProbe:\n            httpGet: { path: /readyz, port: 8080 }\n            periodSeconds: 5\n          livenessProbe:\n            httpGet: { path: /healthz, port: 8080 }\n            periodSeconds: 10\n          lifecycle:\n            preStop:\n              sleep:\n                seconds: 5"
+          }
+        }
+      ],
+      "experiment": {
+        "title": "发布过程采样",
+        "steps": [
+          "保持恒定请求速率，记录请求总数、超时、连接重置和 5xx。",
+          "在测试集群运行 <code>kubectl rollout restart deployment/goticket-api</code>，同时观察 Pod 的就绪变化。",
+          "对齐新旧版本日志、k6 与 Grafana 时间线。若出现失败，定位它们与端点变更、连接排空或启动的关系。"
+        ]
+      },
+      "checklist": [
+        {
+          "id": "c9_4_1",
+          "text": "能说清 startup、readiness、liveness 的失败后果。"
+        },
+        {
+          "id": "c9_4_2",
+          "text": "记录了发布期间请求总数和失败数，说明本次实测结果的适用范围。"
+        },
+        {
+          "id": "c9_4_3",
+          "text": "能在本地抓取一次 pprof 数据，并与发布指标一起复盘。"
+        }
+      ],
+      "refs": [
+        [
+          "Kubernetes · Deployment",
+          "https://kubernetes.io/zh-cn/docs/concepts/workloads/controllers/deployment/"
+        ],
+        [
+          "Pod 生命周期",
+          "https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/"
+        ],
+        [
+          "Kubernetes · 生命周期钩子",
+          "https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/"
+        ]
+      ]
+    }
+  ],
+  "quiz": [
+    "Pod 临时不能接流量，但进程仍可自行恢复，应该让哪种探针失败？",
+    [
+      "startupProbe",
+      "readinessProbe",
+      "livenessProbe"
+    ],
+    1,
+    "就绪探针影响端点是否接收流量，存活探针连续失败可能引起重启。"
+  ]
+}

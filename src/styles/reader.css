@@ -1,0 +1,350 @@
+.reading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 205px;
+  gap: 27px;
+}
+.article {
+  padding: clamp(22px, 3vw, 45px);
+  min-width: 0;
+}
+.article .top {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.article h1 {
+  font-size: clamp(1.65rem, 2.25vw, 2.2rem);
+}
+.article h2 {
+  font-size: 1.27rem;
+  margin-bottom: 13px;
+  line-height: 1.55;
+}
+.article p,
+.article li,
+.dbox li,
+.dbox p {
+  font-size: 1.005rem;
+  color: var(--sub);
+  line-height: 1.95;
+  overflow-wrap: anywhere;
+}
+.article strong,
+.dbox strong {
+  color: var(--ink);
+  font-weight: 620;
+}
+.article p.lead {
+  margin-top: 13px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--line);
+}
+.article section {
+  margin-top: 31px;
+}
+.article ol,
+.article ul,
+.dbox ol,
+.dbox ul {
+  padding-left: 23px;
+}
+.article li + li,
+.dbox li + li {
+  margin-top: 8px;
+}
+.article li::marker,
+.dbox li::marker {
+  font-weight: 650;
+  color: var(--accent);
+}
+.article section h2 .i {
+  color: var(--accent);
+  margin-right: 8px;
+  width: 21px;
+}
+code {
+  font: 0.91em/1.6 var(--mono);
+}
+:not(pre) > code {
+  background: var(--faint);
+  border-radius: 5px;
+  color: var(--accent);
+  padding: 2px 5px;
+  word-break: break-word;
+}
+.snip {
+  background: #172636;
+  color: #e0e9ef;
+  border-radius: 12px;
+  margin-top: 16px;
+  overflow: hidden;
+}
+.snip .pair {
+  background: #203246;
+  font-size: 0.84rem;
+  padding: 9px 16px;
+  border-bottom: 1px solid #314256;
+  color: #c4d2df;
+  gap: 12px;
+}
+.snip .pair > span {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+.snip button {
+  font-size: 0.82rem;
+  color: #e3efef;
+  flex-shrink: 0;
+}
+.snip button:hover {
+  color: #88ece1;
+}
+pre {
+  margin: 0;
+  overflow: auto;
+  white-space: pre;
+  line-height: 1.72;
+  font-size: 0.96rem;
+  padding: 17px 20px;
+  tab-size: 4;
+  text-align: left;
+}
+pre code {
+  font-size: 0.9rem;
+  line-height: 1.72;
+  tab-size: 4;
+}
+pre code .comment {
+  color: #91b5b7;
+}
+pre code .kw {
+  color: #a7c7ff;
+}
+pre code .string {
+  color: #a4e6bc;
+}
+.tablewrap {
+  margin-top: 17px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+table {
+  width: 100%;
+  text-align: left;
+  border-collapse: collapse;
+  font-size: 0.93rem;
+  line-height: 1.75;
+}
+th,
+td {
+  min-width: 108px;
+  vertical-align: top;
+  padding: 12px 14px;
+}
+td {
+  border-top: 1px solid var(--line);
+  color: var(--sub);
+}
+th {
+  background: var(--faint);
+  font-weight: 600;
+}
+td + td,
+th + th {
+  border-left: 1px solid var(--line);
+}
+.toc {
+  position: sticky;
+  top: calc(var(--head) + 30px);
+  align-self: start;
+  padding: 8px 0;
+  max-height: calc(100dvh - var(--head) - 50px);
+  overflow: auto;
+}
+.toc h4 {
+  font-weight: 600;
+  font-size: 0.95rem;
+  margin: 0 0 12px;
+}
+.toclink {
+  display: block;
+  padding: 7px 15px;
+  font-size: 0.88rem;
+  color: var(--muted);
+  border-left: 2px solid var(--line);
+  line-height: 1.55;
+}
+.toclink:hover,
+.toclink.on {
+  color: var(--accent);
+  border-color: var(--bright);
+}
+.toc .button {
+  width: 100%;
+  margin-top: 16px;
+}
+.article .hint,
+.article .exercise {
+  border-radius: 12px;
+  padding: 18px 22px;
+  background: var(--faint);
+}
+.article .exercise {
+  background: var(--mint);
+}
+#checks label {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  margin-top: 9px;
+  color: var(--sub);
+  cursor: pointer;
+  line-height: 1.75;
+}
+#checks label:has(input:checked) {
+  background: var(--mint);
+  border-color: transparent;
+  color: var(--accent);
+}
+#checks input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  accent-color: #008978;
+  margin: 5px 0 0;
+}
+.refs {
+  display: flex;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.refs a {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--accent);
+  font-size: 0.92rem;
+}
+.refs a:hover {
+  background: var(--mint);
+}
+#note {
+  display: block;
+  width: 100%;
+  padding: 15px;
+  border: 1px solid var(--line);
+  resize: vertical;
+  min-height: 120px;
+  background: var(--bg);
+  border-radius: 12px;
+  line-height: 1.7;
+}
+#note:focus {
+  outline: 1px solid var(--bright);
+}
+.endbar,
+.pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 25px;
+}
+.pagination {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: stretch;
+  margin-top: 17px;
+}
+.pagination a {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 15px 20px;
+}
+.pagination a:hover {
+  border-color: var(--bright);
+}
+.pagination .next {
+  text-align: right;
+}
+.pagination small {
+  display: block;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.reading-body {
+  min-width: 0;
+}
+.bookmark {
+  margin-left: auto;
+}
+.bookmark.on svg.i,
+.button.primary .lucide-play {
+  fill: currentColor;
+}
+.quiz {
+  padding: 22px 24px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  margin: 20px 0;
+}
+.quiz p {
+  margin: 10px 0 15px;
+  font-size: 1rem;
+  color: var(--ink);
+  font-weight: 520;
+  line-height: 1.75;
+}
+.quiz button {
+  display: flex;
+  gap: 13px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  color: var(--sub);
+  margin: 8px 0;
+  border-radius: 10px;
+  align-items: baseline;
+  font-size: 0.95rem;
+  line-height: 1.65;
+}
+.quiz b {
+  color: var(--muted);
+  font: 600 1rem var(--mono);
+}
+.quiz button:hover {
+  border-color: var(--bright);
+}
+.quiz .correct {
+  background: var(--mint);
+  border-color: var(--bright);
+  color: var(--accent);
+}
+.quiz .wrong {
+  border-color: #d68572;
+}
+.quiz .feedback:not(:empty) {
+  color: var(--sub);
+  margin-top: 17px;
+  line-height: 1.85;
+}
+.article .quiz {
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+.article .quiz h3 {
+  display: none;
+}

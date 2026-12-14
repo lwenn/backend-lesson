@@ -1,0 +1,136 @@
+#toast {
+  position: fixed;
+  bottom: 32px;
+  left: 50%;
+  transform: translate(-50%, 20px);
+  z-index: 40;
+  opacity: 0;
+  transition: 0.18s;
+  pointer-events: none;
+  padding: 10px 20px;
+  border-radius: 12px;
+  font-size: 0.94rem;
+  background: #1d3942;
+  color: #fff;
+  width: max-content;
+  max-width: 90vw;
+  text-align: center;
+}
+#toast.show {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+dialog {
+  margin: 9vh auto auto auto;
+  background: var(--paper);
+  color: var(--ink);
+  padding: 0;
+  border-radius: 19px;
+  border: 1px solid var(--line);
+  width: min(645px, 94vw);
+  max-height: 82dvh;
+  box-shadow: 0 24px 80px #102a4040;
+}
+dialog::backdrop,
+#mask {
+  background: #0c203c62;
+  backdrop-filter: blur(3px);
+}
+body:has(dialog[open]),
+body.drawer {
+  overflow: hidden;
+}
+.searchbar,
+.dialogtop {
+  gap: 14px;
+  border-bottom: 1px solid var(--line);
+  padding: 15px 20px;
+}
+.searchbar input {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  background: transparent;
+  outline: none;
+  padding: 6px 0;
+  font-size: 1.04rem;
+}
+#results {
+  padding: 10px;
+  max-height: 59dvh;
+  overflow: auto;
+}
+.result {
+  padding: 11px 13px;
+  width: 100%;
+  border-radius: 9px;
+  display: block;
+}
+.result small {
+  display: block;
+  color: var(--muted);
+  margin-top: 2px;
+  font-size: 0.83rem;
+}
+.result b {
+  font-size: 1rem;
+  font-weight: 600;
+}
+.dbox {
+  padding: 20px 24px 25px;
+}
+.dbox p,
+.dbox li {
+  font-size: 0.94rem;
+}
+.dbox h3 {
+  margin: 18px 0 8px;
+}
+.slot {
+  width: 100%;
+  gap: 15px;
+  border-radius: 10px;
+  padding: 14px 12px;
+  font-weight: 600;
+}
+.slot small {
+  font-weight: 400;
+  display: block;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.slot > .i {
+  color: var(--accent);
+  width: 23px;
+  height: 23px;
+}
+.arch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 12px;
+}
+.arch a {
+  background: var(--faint);
+  padding: 13px 15px;
+  border-radius: 11px;
+  font-weight: 600;
+  font-size: 0.95rem;
+}
+.arch a:hover {
+  background: var(--mint);
+  color: var(--accent);
+}
+.arch small {
+  display: block;
+  font-weight: 400;
+  color: var(--muted);
+  margin-top: 3px;
+  font-size: 0.84rem;
+}
+#results > .meta {
+  padding: 4px 13px 8px;
+}
+.backup-tip {
+  margin: 14px 11px 0;
+}

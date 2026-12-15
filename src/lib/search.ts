@@ -26,7 +26,9 @@ const index = chapters.map((c) => ({
       c.checklist?.map((s) => s.text),
     ].join(),
   ),
-  group: normalize(modules[c.m].title + modules[c.m].summary + (c.m === 10 ? 'k8s' : '')),
+  group: normalize(
+    modules[c.m].title + modules[c.m].summary + (modules[c.m].slug === 'kubernetes' ? 'k8s' : ''),
+  ),
 }))
 export function search(query: string, { history, notes }: StudyState) {
   const words = query.trim().split(/\s+/).map(normalize).filter(Boolean)

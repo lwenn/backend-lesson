@@ -8,6 +8,7 @@ import './styles/catalog.css'
 import './styles/reader.css'
 import './styles/dialogs.css'
 import './styles/responsive.css'
+import './pages/library.css'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

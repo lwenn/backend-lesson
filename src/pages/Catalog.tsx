@@ -139,8 +139,9 @@ export function Labs() {
       <section className="paper intro">
         <h1>GoTicket 项目实战</h1>
         <p>
-          主线用 PostgreSQL、Redis 和 RabbitMQ 搭建票务系统。选修实验复用同一批订单，分别练习
-          MySQL、Kafka、RocketMQ 和 ClickHouse。
+          从本地订单接口开始，接入 PostgreSQL、Redis 和
+          RabbitMQ。用并发测试、故障演练和发布记录验证结果。选修实验涵盖
+          MySQL、Kafka、RocketMQ、Elasticsearch 和 ClickHouse。
         </p>
         <Measure
           items={[

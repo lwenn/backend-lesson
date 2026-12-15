@@ -719,3 +719,46 @@
 .toclink {
   width: 100%;
 }
+@media (min-width: 981px) and (max-width: 1190px) {
+  #find {
+    width: 140px;
+  }
+  #find kbd {
+    display: none;
+  }
+  #tabs {
+    gap: 15px;
+  }
+  .header {
+    gap: 16px;
+  }
+}
+@media (min-width: 761px) and (max-width: 850px) {
+  #tabs {
+    gap: 13px;
+  }
+  #tabs a {
+    gap: 4px;
+    font-size: 0.9rem;
+  }
+  .header {
+    gap: 10px;
+  }
+}
+@media (max-width: 500px) {
+  #tabs {
+    padding: 0 7px;
+  }
+  #tabs a {
+    font-size: 0.86rem;
+    gap: 4px;
+  }
+  #tabs a svg.i {
+    width: 16px;
+  }
+}
+@media (max-width: 370px) {
+  #tabs a svg.i {
+    display: none;
+  }
+}

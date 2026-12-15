@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Download, FileText, Search, Upload, X } from 'lucide-react'
 import { modules, pad, readLink } from '../data/course'
+import { findEntries, toolLink } from '../data/library'
 import { search } from '../lib/search'
 import { useStudy } from '../state/study'
 import { backupFormat, parseBackup, type StudyState } from '../state/storage'
@@ -30,7 +31,26 @@ function SearchPanel() {
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
   const list = useRef<HTMLDivElement>(null)
-  const { hits, label } = search(query, state)
+  const { hits: lessons, label } = search(query, state)
+  const tools = query.trim() ? findEntries(query) : []
+  const hits = [
+    ...tools.map((t) => ({
+      href: toolLink(t),
+      title: t.name,
+      detail: '组件库 · ' + t.category + ' · ' + t.level,
+    })),
+    ...lessons.map((c) => ({
+      href: readLink(c),
+      title: c.title,
+      detail:
+        '模块 ' +
+        pad(c.m + 1) +
+        ' · ' +
+        modules[c.m].title +
+        (c.lab ? ' · 实战' : ' · 理论') +
+        (c.extra ? ' · 选修' : ''),
+    })),
+  ]
   useLayoutEffect(() => {
     if (list.current) list.current.scrollTop = 0
   }, [query])
@@ -43,8 +63,8 @@ function SearchPanel() {
         <Search className="i" />
         <input
           autoFocus
-          aria-label="搜索课程、代码与笔记"
-          placeholder="搜索课程、代码与笔记"
+          aria-label="搜索课程、组件、代码与笔记"
+          placeholder="搜索课程、组件、代码与笔记"
           autoComplete="off"
           value={query}
           onChange={(e) => {
@@ -65,15 +85,13 @@ function SearchPanel() {
       <div ref={list} id="results">
         <div className="meta" role="status">
           {label}
+          {tools.length > 0 && '、' + tools.length + ' 个组件'}
         </div>
         {hits.length ? (
           hits.map((c, i) => (
-            <a key={c.id} className={'result ' + (i === active ? 'focused' : '')} href={readLink(c)}>
+            <a key={c.href} className={'result ' + (i === active ? 'focused' : '')} href={c.href}>
               <b>{c.title}</b>
-              <small>
-                模块 {pad(c.m + 1)} · {modules[c.m].title} · {c.lab ? '实战' : '理论'}
-                {c.extra && ' · 选修'}
-              </small>
+              <small>{c.detail}</small>
             </a>
           ))
         ) : (

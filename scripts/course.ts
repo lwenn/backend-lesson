@@ -133,6 +133,31 @@ export function loadCourse(root: string) {
         return chapter
       }),
     )
-    return { ...mod, chapters }
+    return { ...mod, chapters, slug: dir.slice(3) }
   })
+}
+
+const entrySchema = z.strictObject({
+  name: text,
+  category: text,
+  level: z.enum(['必修', '进阶', '选修']),
+  summary: text,
+  repo: z.url({ protocol: /^https$/ }),
+  docs: z.url({ protocol: /^https$/ }),
+  related: z.array(text).min(1),
+})
+export function loadLibrary(folder: string, course: ReturnType<typeof loadCourse>) {
+  const lessons = new Set(course.flatMap((m) => m.chapters.map((c) => c.id)))
+  return readdirSync(folder)
+    .filter((file) => file.endsWith('.md'))
+    .sort()
+    .map((file) =>
+      read(join(folder, file), (source) => {
+        const { meta, body } = frontMatter(source)
+        const info = entrySchema.parse(meta)
+        if (new Set(info.related).size !== info.related.length) throw new Error('关联课程重复')
+        for (const id of info.related) if (!lessons.has(id)) throw new Error('未找到关联课程 ' + id)
+        return { ...info, slug: file.slice(0, -3), body: text.parse(body) }
+      }),
+    )
 }

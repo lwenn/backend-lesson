@@ -15,10 +15,14 @@ import { modules, chapters, pad, readLink, moduleLink, type Chapter } from '../d
 import { useStudy } from '../state/study'
 import { Breadcrumbs, Footer, Tags } from '../components/ui'
 import { Markdown } from '../components/Markdown'
+import { RelatedTools } from './Library'
 import { Quiz } from '../components/Quiz'
 
 function jump(id: string) {
-  document.getElementById(id)?.scrollIntoView({ block: 'start' })
+  const target = document.getElementById(id)
+  const answer = target?.querySelector('details')
+  if (answer) answer.open = true
+  target?.scrollIntoView({ block: 'start' })
   if (id === 'notes') document.getElementById('note')?.focus({ preventScroll: true })
 }
 function Mark({ chapter: c }: { chapter: Chapter }) {
@@ -194,13 +198,23 @@ export function Reader({ chapter: c }: { chapter: Chapter }) {
             <p className="lead">{c.summary}</p>
             {blocks.map(({ id, title, body, style, icon: Icon }) => (
               <section key={id} id={id} className={style}>
-                <h2>
-                  {Icon && <Icon className="i" />}
-                  {title}
-                </h2>
-                {body}
+                {title === '参考解答' ? (
+                  <details className="solution">
+                    <summary>查看参考解答</summary>
+                    {body}
+                  </details>
+                ) : (
+                  <>
+                    <h2>
+                      {Icon && <Icon className="i" />}
+                      {title}
+                    </h2>
+                    {body}
+                  </>
+                )}
               </section>
             ))}
+            <RelatedTools chapter={c} />
             <div className="endbar">
               <Mark chapter={c} />
               {skip ? (

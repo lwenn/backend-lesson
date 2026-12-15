@@ -9,6 +9,7 @@ import {
   FileText,
   FlaskConical,
   LayoutGrid,
+  LibraryBig,
   Map as MapIcon,
   Menu,
   Moon,
@@ -25,6 +26,7 @@ import { Progress } from './ui'
 const nav = [
   ['home', MapIcon, '学习路线'],
   ['labs', FlaskConical, '项目实战'],
+  ['library', LibraryBig, '组件库'],
   ['records', BookOpen, '学习记录'],
 ] as const
 

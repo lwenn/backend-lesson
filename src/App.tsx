@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Dialogs } from './components/Dialogs'
 import { Header, Sidebar } from './components/Navigation'
+import { Library } from './pages/Library'
 import { Home } from './pages/Home'
 import { ModulePage, Labs, Records } from './pages/Catalog'
 import { Reader } from './pages/Reader'
@@ -84,6 +85,8 @@ export function App() {
             <ModulePage key={module.id} module={module} />
           ) : page === 'labs' ? (
             <Labs />
+          ) : page === 'library' ? (
+            <Library entry={route.entry} />
           ) : page === 'records' ? (
             <Records />
           ) : (

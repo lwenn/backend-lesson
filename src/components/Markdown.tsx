@@ -20,6 +20,7 @@ const components: Components = {
     )
   },
   a({ href, children }) {
+    if (href?.startsWith('#')) return <a href={href}>{children}</a>
     return (
       <a href={href} target="_blank" rel="noopener noreferrer">
         {children}

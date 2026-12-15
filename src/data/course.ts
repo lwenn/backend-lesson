@@ -14,4 +14,4 @@ export const theory = chapters.filter((c) => !c.lab)
 export const allChecks = labs.flatMap((c) => c.checklist ?? [])
 export const pad = (n: number) => String(n).padStart(2, '0')
 export const readLink = (c: Chapter) => '#read/' + c.id
-export const moduleLink = (m: CourseModule) => '#module/' + (m.id + 1)
+export const moduleLink = (m: CourseModule) => '#module/' + m.slug

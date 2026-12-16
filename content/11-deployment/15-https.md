@@ -12,6 +12,8 @@ summary: 把 GoTicket 服务打包成镜像，配置 Nginx 反向代理、WebSoc
 2. **Nginx 反向代理与限流**：配置 `/api/` 转发至 API 服务（开启 `upstream keepalive` 与 IP 限流），配置 `/ws` 转发至 WebSocket 网关（透传 `Upgrade` 与 `Connection` 头）。
 3. 本地使用上一节证书，把示例的域名替换为 localhost、证书和私钥路径改为实际路径，监听可改为 127.0.0.1:8443。拥有域名时再练习 ACME 续期。
 
+先绕过代理，在本地分别验证 API 和网关进程。确认 API 的健康检查路径、网关的握手路径和两个监听端口。再接入 Nginx，逐项比较经过代理后的状态码与后端日志。若代理也运行在容器中，示例中的回环地址要改成同网络的服务名和对应端口。
+
 ## 核心配置：Nginx API + WebSocket 代理配置
 
 在 Nginx 中同时代理普通 HTTP 接口与 WebSocket 长连接网关：
@@ -54,6 +56,8 @@ server {
     }
 }
 ```
+
+普通请求在响应完成后可以继续复用上游连接。WebSocket 使用 HTTP/1.1 升级时，代理需要显式转发 Upgrade 和 Connection。握手成功应返回 101。若出现 404，先核对 /ws 的路径转发。若能握手却总在固定的空闲时间后断开，比较心跳间隔与各层读取超时。
 
 ## 验收清单
 

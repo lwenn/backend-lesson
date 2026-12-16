@@ -28,6 +28,8 @@ spec:
     namespace: goticket-lab
 ```
 
+Argo CD 持续比较 Git 声明和目标集群里的资源。Application 记录从哪里获取模板、按什么配置渲染、向哪个集群和命名空间交付。它自身通常位于 argocd 命名空间，destination.namespace 才是应用部署的位置。若仓库访问失败，先检查源配置，若权限拒绝则检查项目范围。
+
 ## 先手动同步
 
 在测试环境应用清单后，检查 Diff。Argo CD 用 Helm 渲染资源，由控制器负责同步。Synced 表示配置符合期望，Healthy 表示健康检查通过。配置一致时容器仍可能启动失败。
@@ -40,6 +42,8 @@ argocd app diff goticket-lab
 argocd app sync goticket-lab
 argocd app wait goticket-lab --sync --health --timeout 180
 ```
+
+先用 diff 检查本次预计创建和修改的对象，再 sync 提交变更。wait 同时检查同步与健康，仍需用真实业务路径做最后验证。若变更中出现未计划移除的 Service，应先追查模板条件与 release 名，再决定是否继续。
 
 ## 再评估自动同步
 
@@ -54,9 +58,12 @@ spec:
       prune: false
 ```
 
+selfHeal 影响集群内手工改动是否被自动纠正，prune 影响已经从期望清单中删除的资源是否会被自动清理。两者效果不同。可以在独立练习命名空间先修改一个无关标签，观察同步状态，再测试配置仓库提交后是否自动部署。
+
 ## 容易忽略的细节
 
 - 同一组资源使用一个发布控制者。GitOps 回退时把 Git 中镜像版本恢复到已验证值，再同步。单独回退集群可能被后续同步覆盖。
+- 把集群中正在运行的镜像摘要和控制器最近成功同步的 Git 提交一起记录。若手动恢复旧版本后又自动切回，就能根据同步时间线确定是哪次期望状态覆盖了现场修改。
 
 ## 官方参考
 

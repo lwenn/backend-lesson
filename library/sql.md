@@ -33,6 +33,8 @@ s := db.Stats()
 fmt.Println(s.InUse, s.WaitCount, s.WaitDuration)
 ```
 
+假设 10 条连接都被事务占用，第 11 个请求会等待有人归还连接，或等到自己的上下文超时。InUse 是采样时刻正在使用的数量，WaitCount 和 WaitDuration 是累计值。相隔一分钟取两次样，若等待次数增加，用等待时长的增量除以新增等待次数，可粗估这一段时间的平均等待。
+
 ## 选型与排错
 
-连续采样两个时间点看等待增量。调用 Query 后检查错误、关闭 Rows 并读取 Rows.Err。只用 PostgreSQL 且需要原生 COPY 时可选 pgx。
+调用 Query 后检查错误、关闭 Rows 并读取 Rows.Err。只用 PostgreSQL 且需要原生 COPY 时可选 pgx。

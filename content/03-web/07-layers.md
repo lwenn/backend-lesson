@@ -6,7 +6,9 @@ summary: 掌握 Handler → Service → Repository 经典三层架构、面向�
 
 ## 标准三层架构与依赖倒置
 
-为了防止业务逻辑与 HTTP 框架、数据库驱动强耦合，服务端代码应严格划分为三层：**Handler 层**（解析 HTTP/gRPC 请求、参数校验、调用 Service、封装响应）、**Service 层**（纯业务逻辑、事务编排、权限校验，不感知 HTTP）、**Repository 层**（封装 SQL/Redis 数据读写）。Go 推崇在消费方（Service）定义最小接口，通过构造函数完成**依赖注入（DI）**，使核心业务逻辑无需启动真实数据库即可进行单元测试。
+为了防止业务逻辑与 HTTP 框架、数据库驱动强耦合，本例按三种职责拆分：**Handler 层**（解析 HTTP/gRPC 请求、参数校验、调用 Service、封装响应）、**Service 层**（纯业务逻辑、事务编排、权限校验，不感知 HTTP）、**Repository 层**（封装 SQL/Redis 数据读写）。Go 推崇在消费方（Service）定义最小接口，通过构造函数完成**依赖注入（DI）**，使核心业务逻辑无需启动真实数据库即可进行单元测试。
+
+一笔创建订单请求进入 Handler 时，先从已验证的会话读取用户，从 JSON 读取场次，再构造普通参数。Service 决定能否预订，以及扣减和写单是否需要一起提交。Repository 执行参数化查询，报告库存冲突或数据库错误。最后由 Handler 把业务结果翻译成 HTTP 响应。
 
 ## 无状态服务怎样扩容
 
@@ -48,6 +50,8 @@ func (s *Service) GetProfile(ctx context.Context, id int64) (*User, error) {
 	return s.repo.FindByID(ctx, id)
 }
 ```
+
+把下单请求交给实例 A，把查询交给实例 B。若 A 只把订单保存到本地 map，B 就会报告订单不存在。将必须共享的状态落到数据库后，A 和 B 可以各自维护连接池。示例中服务只依赖查找用户的能力，因此单元测试可以注入一个返回指定用户或错误的实现。
 
 ## 容易忽略的细节
 

@@ -8,6 +8,8 @@ summary: 同一买家的两个请求同时到达不同实例，二者都没查�
 
 对用户与请求键设置唯一约束，绑定影响业务的字段摘要。获得执行权的事务扣库存、创建订单并存储结果。其他请求等待或返回处理中，完成后重放相同结果。
 
+假设用户 7 的第一次下单已占走最后一张票，但响应丢了。下一次请求要回答“这一笔是否成功”，不能只回答“现在还有没有票”。因此客户端给同一购买意图分配固定的键，服务端用用户和键确定记录归属，再比较场次、票数等决定业务含义的字段。
+
 ## 动手验证
 
 ```sql
@@ -15,6 +17,8 @@ CREATE TEMP TABLE requests(uid bigint,k text,event_id bigint,PRIMARY KEY(uid,k))
 INSERT INTO requests VALUES(7,'r1',42) ON CONFLICT DO NOTHING RETURNING *;
 INSERT INTO requests VALUES(7,'r1',43) ON CONFLICT DO NOTHING RETURNING *;
 ```
+
+两次 INSERT 都在同一连接中执行。第一次插入后会返回一行，第二次遇到冲突时 DO NOTHING 只表示没有创建记录。还要 SELECT 找到原记录，比较 event_id。若场次一致可以恢复原结果，若不同则应报告键冲突。临时表示例只观察唯一约束，下一步才引入并发等待。
 
 ## 实验：让两条连接同时争夺执行权
 

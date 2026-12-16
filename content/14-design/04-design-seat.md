@@ -8,6 +8,8 @@ summary: 同一张座位图被两人打开，怎样保证两人不会同时获�
 
 为场次与座位建立唯一行，状态含可售、预留与已售，保存持有人和预留期限。多座连购要求在同一事务中按稳定顺序领取，任意一个失败便整体回滚。
 
+假设买家同时选择 A3 和 A4，系统只检查场次还有两张余票并不足以保证这两个座位都可用。应先去掉请求里重复的座号，再按场次和座号的固定顺序尝试预留。若只更新一行，就回滚整个组合，避免买家在未同意拆分时只拿到其中一个座位。
+
 ## 动手验证
 
 ```sql
@@ -16,6 +18,8 @@ INSERT INTO seats VALUES(1,'A3',NULL);
 UPDATE seats SET holder=7 WHERE event_id=1 AND seat='A3' AND holder IS NULL RETURNING *;
 UPDATE seats SET holder=8 WHERE event_id=1 AND seat='A3' AND holder IS NULL RETURNING *;
 ```
+
+演示用 holder 为空代表未被占用。第一次更新完成后，主键仍然相同，但行已经不满足第二次更新的条件。核对 RETURNING 和最终的 holder。完成下方扩展后，释放操作也要检查具体预留编号，避免把后来买家的座位释放掉。
 
 ## 实验：识别释放后重新预留的同一座位
 

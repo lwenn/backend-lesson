@@ -12,6 +12,8 @@ summary: 把 HTTP 超时配置、分层和路由组织在一起，搭建第一�
 2. **统一响应体与业务错误码**：封装统一的 JSON 响应结构（`code`、`message`、`data`、`request_id`）。
 3. **生产级 HTTP Server**：显式配置 `ReadHeaderTimeout`、`ReadTimeout`、`WriteTimeout` 与 `IdleTimeout`，并暴露 `GET /healthz` 健康检查接口。
 
+先保证只有健康检查的最小服务能启动。再从一个只读场次接口开始，把解析 ID 的代码放在 Handler，查询规则放进 Service，临时用内存实现 Repository。完成后将仓储替换为数据库实现，保留相同的业务和处理器测试。这样遇到问题能分清是启动、HTTP 绑定还是数据访问出错。
+
 ## Gin 路由与服务端超时
 
 在项目根目录执行 `go get github.com/gin-gonic/gin`，替换入门版 main.go。执行 `go mod tidy` 和 `go run ./cmd/api`。示例只实现健康检查，业务路由与依赖注入由你补全。
@@ -60,6 +62,8 @@ func main() {
 	}
 }
 ```
+
+Gin 路由器能作为 http.Handler 交给标准库 Server。一个负责找到处理函数，另一个负责监听、连接期限和关闭。先用 curl 检查正常路径，再请求未注册的路径。若能收到 404，说明监听和路由分派已经工作，下一步检查方法、分组前缀和路径注册。把构建路由的部分提取为函数，方便后面用 httptest 回归。
 
 ## 验收清单
 

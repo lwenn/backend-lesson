@@ -9,11 +9,15 @@ extra: true
 
 text 分词后匹配，keyword 保留精确值，日期和金额使用能表达范围的类型。一个标题可以同时建分词和原始值子字段。聚合优先使用可按文档读取的 doc values。
 
+假设标题为 Go Live，希望输入 live 能命中，又希望汇总时整个 Go Live 只算一个标题。前一种要对标题做切分、规范化，后一种要保留完整字符串。可以让同一个输入字段产生两个索引表示，避免业务写入时维护两份相同内容。
+
 ## 动手验证
 
 ```json
 {"mappings":{"properties":{"title":{"type":"text","fields":{"raw":{"type":"keyword"}}},"city":{"type":"keyword"},"price_cents":{"type":"long"},"starts_at":{"type":"date"}}}}
 ```
+
+下面的 title.raw 是 title 的多字段定义，写入文档时只需传入 title。查询词项时检索引由词找到文档，按城市聚合时则要从每条命中文档找到对应城市。doc values 正是为后一个方向准备的列式表示。价格用最小货币单位保存为整数，便于做数值比较。
 
 ## 实验：用两条文档复核映射
 

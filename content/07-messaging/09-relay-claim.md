@@ -8,6 +8,8 @@ summary: 同时启动两个转发进程，希望并行扫描发件箱且不会�
 
 使用 FOR UPDATE SKIP LOCKED 跳过其他事务已领取的行，在短事务中写入租约截止时间与领取轮次。提交后再访问 broker，避免长时间持数据库锁。
 
+两个进程同时轮询最早的 20 条记录。如果只使用 SELECT，可能拿到相同的一批。使用 FOR UPDATE 后，行在事务结束前被锁住。加 SKIP LOCKED 后，后来的领取者会跳过正被锁住的行，继续寻找其他任务。事务提交后行锁就释放，后续靠租约字段表示这批消息已有领取者。
+
 ## 动手验证
 
 ```sql
@@ -24,6 +26,8 @@ WITH picked AS (
 SET lease_until = now() + interval '30 seconds', epoch = o.epoch + 1
 FROM picked p WHERE o.msg_id = p.msg_id RETURNING o.msg_id, o.epoch;
 ```
+
+WITH 先找出未发布且可领取的行，UPDATE 在同一条语句内写入新的截止时间和轮次。RETURNING 返回的是本次实际取得的编号与轮次。没有行返回时可能有任务正在别人手中，不能仅据此判定所有消息都已发布。
 
 ## 实验：让旧转发进程迟到
 

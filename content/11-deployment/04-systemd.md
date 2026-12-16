@@ -8,6 +8,8 @@ summary: 在单机上如何让 GoTicket 随系统启动并控制异常重启？
 
 服务以前台进程运行，使用专用低权限账户、绝对路径和固定工作目录。失败时带间隔重试。停止超时应覆盖应用的摘流、等待和资源清理预算。
 
+systemd 根据 unit 文件启动应用，跟踪主进程并记录它如何退出。若应用自行转入后台，服务管理器可能难以正确跟踪真正的工作进程。让 Go 程序保持前台运行，日志写到标准输出，管理器就能统一处理启动、停止、失败重试和日志收集。
+
 ## 动手验证
 
 ```ini
@@ -25,6 +27,8 @@ TimeoutStopSec=30
 [Install]
 WantedBy=multi-user.target
 ```
+
+保存为 goticket.service 并用 systemd-analyze verify 检查。WorkingDirectory 决定相对路径的起点，ExecStart 指向可执行文件，User 必须能读取配置并执行该文件。RestartSec 只改变失败后的重试间隔。如果日志每隔五秒出现同一条初始化错误，优先检查首次失败的原因。
 
 ## 独立练习
 

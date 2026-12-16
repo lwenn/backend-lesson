@@ -34,6 +34,8 @@ changes:=cli.Watch(ctx,"/demo/api/",clientv3.WithPrefix(),clientv3.WithRev(r.Hea
 for batch:=range changes { if batch.Err()!=nil{return batch.Err()} }
 ```
 
+假设首次读取返回修订号 80，注册信息在读取结束和订阅建立之间更新到 81。从 81 开始订阅就能补到这次变化。先用读取结果初始化地址表，后续按事件增删。若服务端已压缩掉需要的历史版本，客户端应重新读取完整地址表，再根据新的修订号订阅。
+
 ## 选型与排错
 
 在另一终端添加和删除练习键，检查事件修订号。高频库存计数不宜放进协调存储。若仅需集群内服务发现，先评估现成的 Kubernetes Service。

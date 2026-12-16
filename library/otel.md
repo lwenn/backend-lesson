@@ -35,6 +35,8 @@ if err!=nil{span.RecordError(err);span.SetStatus(codes.Error,"reserve failed")}
 return err
 ```
 
+Start 返回的 ctx 包含当前跨度。将它传给 reserve 后，内部创建的数据库跨度才能找到父级。若仍然传旧上下文，两个操作在时间线上可能变成并列关系。RecordError 留下具体异常事件，SetStatus 标记这段工作失败，最后由 End 确定结束时间。
+
 ## 选型与排错
 
 仅安装 API 可能没有实际导出。比较采样决策、Collector 接收量和导出量。RecordError 与状态设置有不同职责，避免把原始敏感业务参数放入属性。

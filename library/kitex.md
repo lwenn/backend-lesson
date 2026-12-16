@@ -17,6 +17,16 @@ related:
 
 ## 最小实验
 
+先在空目录执行 `go mod init example.com/ticket`。将下方的接口保存为 ticket.thrift。该接口用一个 64 位订单号换取状态字符串。生成后在服务实现中让订单 42 固定返回 PENDING，再用生成的客户端查询它。这个步骤先验证两端能否按相同的参数类型和方法名交换数据。
+
+```thrift ticket.thrift
+namespace go ticket
+
+service TicketService {
+    string GetOrderStatus(1: i64 orderID)
+}
+```
+
 ```sh
 go install github.com/cloudwego/kitex/tool/cmd/kitex@latest
 "$(go env GOPATH)/bin/kitex" -version

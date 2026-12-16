@@ -15,6 +15,8 @@ extra: true
 | 热点读 | 低延迟与过期一致性 | Redis 缓存场次详情 |
 | OLAP 多维统计 | 扫描字节数与聚合成本 | ClickHouse 统计出票事件 |
 
+假设一条明细还有收货信息、备注等数十列，报表只关心场次、时间和成交金额。按列组织后，查询可以跳过大部分无关列。同一列的数据类型一致，相邻数值或重复值也常能获得较好的压缩效果。反过来，若要按订单号频繁修改单条记录并立刻检查库存，仍应交给交易库。
+
 ## 打开列数据库终端
 
 示例只在本机容器内执行查询，无需开放公网端口。等待服务初始化后进入客户端，后续 SQL 在该客户端内运行。练习后用 `docker stop gt-clickhouse` 暂停，再用 docker start 恢复。
@@ -24,6 +26,8 @@ docker run -d --name gt-clickhouse clickhouse/clickhouse-server
 docker logs --tail 10 gt-clickhouse
 docker exec -it gt-clickhouse clickhouse-client
 ```
+
+进入终端后先执行 `SELECT version(), timezone();`，记录数据库版本和当前时区。表中时间显式声明为 UTC，和运营按本地日期查看的报表可能存在跨日差异。后续练习使用同一个数据库，若重连后找不到表，先用 `SELECT currentDatabase();` 确认位置。
 
 ## 用查询方式推导排序键
 
@@ -42,9 +46,13 @@ PARTITION BY toYYYYMM(ts)
 ORDER BY (event_id, ts, order_id);
 ```
 
+查询某场 10 点到 11 点的销量时，先利用月份排除其他分区，再在各个数据部件内找到该场次对应的连续区间。排序键最后的 order_id 只在场次和时间相同时继续排序。用同一订单编号插入两行不会触发唯一冲突。
+
 ## 写入与后台合并
 
 大量小批次写入会产生许多数据部件，后台合并可能跟不上。分批写入并观察 system.parts 中活跃部件数。若改用 ReplacingMergeTree，必须设计稳定的排序键和版本，后台合并没有即时去重保证。
+
+一个新批次会生成一个或多个按键排序的数据部件。后台再把较小部件合成较大的部件。合并能减少文件与读取开销，普通 MergeTree 却不会借此识别两条相同记录是否代表重复出票。
 
 ## 官方参考
 

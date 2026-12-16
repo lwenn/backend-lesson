@@ -16,6 +16,8 @@ version: 0.1.0
 type: application
 ```
 
+Chart 是一组带参数的 Kubernetes 清单。先准备好前面构建的 API 镜像并加载到本地集群，Chart 本身不负责编译 Go 程序。Helm 先读取元数据和默认值，再用传入的环境配置渲染模板。每次安装有一个 release 名，多个安装可复用同一份 Chart。Chart 包版本、应用镜像版本和某次安装的修订号需要分别记录。
+
 ## 分离默认值和环境覆盖
 
 先创建 values.yaml，再在同目录创建内容为 `replicas: 2` 的 values-lab.yaml。镜像使用前面加载到 kind 的版本，应用须实现两个探针路径。
@@ -27,6 +29,8 @@ image:
   tag: lab-v1
 port: 8080
 ```
+
+默认副本数为 1，练习文件只覆盖 replicas 时，镜像仓库、标签和端口仍继承默认配置。把每个环境确实需要变化的字段集中到 values 文件，通用的探针和资源结构留在模板里。
 
 ## 把部署和服务放进同一个模板
 
@@ -70,6 +74,8 @@ spec:
       targetPort: http
 ```
 
+把 Release.Name 手工代入 demo，逐行核对 Deployment 的选择器、Pod 标签和 Service 的选择器是否指向同一组实例。模板表达式能成功求值，只能说明输入可渲染。如果三处命名约定不同，Pod 仍可能全部正常运行却没有流量。
+
 ## 先渲染，后安装
 
 所有命令从仓库根目录执行。下面是手动 Helm 练习，使用单独命名空间。第二次升级后查看历史，在测试环境用 helm rollback 回到上一版本。
@@ -83,9 +89,12 @@ helm upgrade --install demo "$chart" -n helm-lab --create-namespace \
 helm history demo -n helm-lab
 ```
 
+先对比渲染出的副本数与镜像标签，再检查安装历史。相同 release 名执行 upgrade 会形成新的修订。若安装超时，先查看命名空间里的 Pod 事件，区分镜像错误、调度失败和探针失败，避免反复重试相同的模板。
+
 ## 容易忽略的细节
 
 - 模板渲染成功无法验证镜像能否拉取、依赖能否连接。对照 kubectl describe、容器日志和探针检查运行状态。
+- 例如 values 中的镜像标签拼错，渲染出的 YAML 仍然合法。调度成功后，节点拉取镜像才会失败。此时容器还没开始执行，应用日志可能为空，先从 Pod 事件中核对镜像名与拉取结果。
 
 ## 官方参考
 

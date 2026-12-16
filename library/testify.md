@@ -36,6 +36,8 @@ func TestLastTicket(t *testing.T){
 }
 ```
 
+第一次预订成功是后续判断的前提，require 失败时会立刻终止这条测试。之后用 assert 检查库存和第二次预订的错误，即使库存不对仍可收集第二个结果。再补一次库存断言，确认失败的预订也没有把库存减成负数。
+
 ## 选型与排错
 
 把首个参数改为 2，观察 require 立即中止。不要在额外 goroutine 中直接调用要求 FailNow 的断言，先收集结果，由测试主 goroutine 判断。

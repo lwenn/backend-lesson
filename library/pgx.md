@@ -51,6 +51,8 @@ func main() {
 }
 ```
 
+为本机练习数据库设置 DATABASE_URL，成功时最后一行会打印 `<nil>`。新建连接池时未必已经和数据库完成握手，Ping 才会借用一条连接确认可以通信。若 Ping 成功而查订单失败，接下来用相同账号核对数据库名、表所在的 schema 和读取权限。
+
 ## 选型与排错
 
-先把 DATABASE_URL 指向本地练习库，成功打印 nil。连接池满时观察 AcquiredConns 和 AcquireDuration。短查询用 pool.QueryRow，显式 Acquire 后必须 Release。
+连接池满时观察 AcquiredConns 和 AcquireDuration。短查询用 pool.QueryRow，显式 Acquire 后必须 Release。

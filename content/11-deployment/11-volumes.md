@@ -8,6 +8,8 @@ summary: 如何证明数据库数据能够跨容器生命周期保存？
 
 容器可写层随容器移除而消失。命名卷独立于容器存在，绑定挂载则依赖宿主路径和权限。可持久化不代表可恢复，误写也会持久保留。
 
+假设 PostgreSQL 把数据写入 /var/lib/postgresql/data。如果该目录没有持久化挂载，重建时使用一个新的可写层就可能看不到原来的数据。若使用命名卷，需要让新容器再次挂载同一个卷。修改宿主目录绑定时还要检查容器进程的用户是否有权读取旧文件。
+
 ## 动手验证
 
 ```sh
@@ -16,6 +18,8 @@ docker volume create gt-volume-demo
 docker run --rm -v gt-volume-demo:/data alpine sh -c 'echo order42 >/data/probe'
 docker run --rm -v gt-volume-demo:/data:ro alpine cat /data/probe
 ```
+
+第一条运行命令在挂载点写入标记，容器退出后自动移除。第二个容器把同一个卷以只读方式挂载，仍应打印 order42。换用全新的卷就看不到该文件。卷保留了写入，也会保留误删和错误更新，因此还需要在独立位置保存备份。
 
 ## 独立练习
 

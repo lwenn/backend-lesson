@@ -8,6 +8,8 @@ summary: 用户能查询自己的订单，不代表能读取同一场次下其�
 
 处理器只从验证过的身份拿到用户标识。Repository 以资源 ID 和所属用户共同过滤；批量导出、详情、WebSocket 订阅都需要同一边界。缓存命中路径也要执行策略。
 
+若先用订单号把整行读出来，再让不同调用方各自检查权限，很容易在新增导出或通知功能时漏掉一次检查。可以把普通用户查询设计成必须同时传入 userID 和 orderID 的方法，管理查询则单独声明权限、租户范围和审计规则。
+
 ## 动手验证
 
 ```sql
@@ -15,6 +17,8 @@ SELECT id,status FROM orders WHERE id=$1 AND user_id=$2;
 UPDATE orders SET status='CANCELLED'
 WHERE id=$1 AND user_id=$2 AND status='PENDING' RETURNING id;
 ```
+
+第一个占位符取订单编号，第二个必须来自已经验证的身份。取消时把归属和状态同时写进 WHERE，检查返回行数。返回空集可能是订单不存在、归属不同或已出票。对外按约定隐藏他人资源，对内只在有权限的范围内判断能否重试。
 
 ## 实验：覆盖正常与拒绝路径
 

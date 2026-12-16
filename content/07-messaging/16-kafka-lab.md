@@ -18,6 +18,8 @@ printf '42:created\n42:issued\n43:created\n' | \
   --topic goticket.orders.lab --property parse.key=true --property key.separator=:
 ```
 
+创建的是三个独立分区。前两条记录都使用键 42，观察它们是否落到同一个分区且 created 在 issued 前。43 也可能恰好被映射到相同分区。验证时不要要求不同键一定分开，也不要依据多个分区混合显示的行顺序判断全局先后。
+
 ## 消费并查看组位点
 
 让消费者保持运行，等待一次自动提交。另开终端执行最后一行。再把组名改成新的 report-lab 重跑消费者，观察独立读取。
@@ -30,9 +32,12 @@ bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
 bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group issue-lab
 ```
 
+按分区逐行核对输出。CURRENT-OFFSET 是组已经提交的下一读取位置，LOG-END-OFFSET 是日志末端位置，两者之差是这里观察的 LAG。停掉消费者后继续发送，末端位置会上升，组位点暂时不动。重启原组和启动新组时分别记录第一条读到的位置。
+
 ## 容易忽略的细节
 
 - 已有消费组有有效提交位置时，--from-beginning 不会自动覆盖它。控制台自动提交仅用于观察现象，业务 Worker 需要按处理结果提交。
+- 用一个全新的练习组从头读取，再用刚才的组重启。两个组读取同一主题却从不同位置开始，因为进度按消费组、主题和分区分别保存。比较结果前还要确认早期记录仍在保留期内。
 
 ## 验收清单
 

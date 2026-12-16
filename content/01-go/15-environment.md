@@ -11,6 +11,8 @@ summary: 用 Docker Compose 按需启动数据库、缓存和消息队列。先�
 1. 安装 Docker Compose 插件，确认 `docker compose version` 能输出版本信息。
 2. 将配置保存到 `deploy/docker/docker-compose.yml`。示例账号仅用于本地空数据环境。
 
+这三项服务分别承担持久化订单、保存短期计数和传递异步任务。每个容器有自己的进程和网络环境，Compose 把启动参数、端口映射和持久化目录写在一起，便于团队在各自机器上得到相同的依赖拓扑。
+
 ## 三项依赖，一份配置
 
 所有端口只绑定回环地址。先单独启动 PostgreSQL，再逐步加入 Redis 和 RabbitMQ。服务处于 running 只表示进程启动，需要再做一次功能检查。
@@ -62,6 +64,8 @@ volumes:
   mq_data:
 ```
 
+以 PostgreSQL 为例，映射左侧指定宿主机回环地址和端口，右侧指定容器内端口。宿主机上的 Go 程序连接 127.0.0.1，另一个同网络的容器则按服务名 postgres 连接。卷会在容器重建后保留旧表和数据，不能假设每次启动都是空库。
+
 ## 逐项验证依赖
 
 在项目根目录运行。没有安装 k6 时先完成服务启动，进入并发实验前补装即可。练习结束使用 `docker compose -f deploy/docker/docker-compose.yml stop` 暂停容器并保留数据。
@@ -76,6 +80,8 @@ docker compose exec redis redis-cli PING
 docker compose exec rabbitmq rabbitmq-diagnostics -q ping
 k6 version
 ```
+
+依次核实进程状态、协议响应和应用所需的能力。Redis 的 PONG 能证明服务器回应了命令，不能证明业务键已经存在。PostgreSQL 即使接受连接，迁移也可能尚未执行。首次排查连接失败时，先确认运行命令的位置和目标端口，再查看对应服务的启动日志。
 
 ## 验收清单
 

@@ -24,6 +24,8 @@ CREATE TABLE migration_probe(id bigint PRIMARY KEY);
 DROP TABLE migration_probe;
 ```
 
+在单独的练习目录保存这个文件，连接空白练习库执行一次 Up。检查 migration_probe 表和迁移版本记录，再执行一次 Up，已登记的版本应当被跳过。Down 会删除整张表，连同后来写入的行一起删除。因此测试回退时还要检查数据会发生什么变化。
+
 ## 选型与排错
 
 安装 goose CLI，在独立临时库执行 goose postgres "$DEMO_DATABASE_URL" up。回退删除表也会丢数据。与 migrate 二选一维护版本历史，避免两个工具各自判定进度。

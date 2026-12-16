@@ -8,13 +8,19 @@ summary: 集群内能解析到 API 名称，请求却始终失败。
 
 普通 ClusterIP Service 的 DNS 返回稳定虚拟地址，EndpointSlice 列出候选后端地址和就绪条件。Service 通过选择器找到 Pod，port 与 targetPort 再决定连接落点。
 
+以上一份清单为例，同一命名空间内的调用方可用 goticket-api-svc 访问端口 80。DNS 解析通常得到 Service 的虚拟 IP。转发组件再根据就绪端点选中一个 Pod，最终向它的 8080 端口发送数据。这几个步骤分别依赖名称、标签和端口配置，任何一处都可能单独出错。
+
 ## 动手验证
 
 ```sh
-kubectl -n goticket get svc ticket-api -o yaml
-kubectl -n goticket get endpointslice -l kubernetes.io/service-name=ticket-api -o yaml
-kubectl -n goticket get pods --show-labels
+kubectl get svc goticket-api-svc -o yaml
+kubectl get endpointslice -l kubernetes.io/service-name=goticket-api-svc -o yaml
+kubectl get pods --show-labels
 ```
+
+先从 Service 找到 selector，再对照 Pod 的 labels。检查 EndpointSlice 中的 addresses、ports 和 conditions.ready。若标签一致却没有就绪地址，用 describe pod 查看探针事件。如果端口写错，EndpointSlice 仍可能列出看似健康的地址，所以还要确认进程真实监听的端口。
+
+若要定位一次失败，先用相同测试客户端直接访问就绪 Pod 的 8080，再访问 Service 的 80。前者成功、后者失败时，优先核对端口映射与转发路径。若前者也失败，应先排查应用监听和 Pod 之间的网络可达性。
 
 ## 独立练习
 

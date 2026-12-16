@@ -8,6 +8,8 @@ summary: 一台分片网络满载，整体 CPU 却很低。
 
 峰值流量约等于访问次数乘以响应大小。热键可能只是几十字节计数器，大键则可能是低频的座位表。拆分字段可以减少单次回包，但会增加一致性和组装成本。
 
+先把访问频率和返回大小分成两列。一个每秒读取十万次的场次名称可能只占几十字节，按内存排序很难发现。另一张只读几次的座位图可能一次返回数万项，导致同一节点后续请求排队。前者需要减少重复访问，后者需要缩小每次操作的范围。
+
 ## 动手验证
 
 ```sh
@@ -16,6 +18,8 @@ redis-cli MEMORY USAGE demo:event:7
 redis-cli HLEN demo:event:7
 redis-cli HMGET demo:event:7 title stock
 ```
+
+复用对象编码课创建的 Hash。若已过期，先执行 `redis-cli HSET demo:event:7 title Show stock 10`。TYPE 确认值类型，HLEN 返回字段数，HMGET 只取指定字段。MEMORY USAGE 包含对象管理成本，不能直接当作网络响应大小。比较优化前后还需测量回复字节数。
 
 ## 独立练习
 

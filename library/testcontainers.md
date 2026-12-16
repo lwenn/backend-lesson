@@ -36,6 +36,8 @@ dsn,err:=db.ConnectionString(ctx,"sslmode=disable")
 if err!=nil||dsn==""{t.Fatal("missing test database")}
 ```
 
+测试进程启动独立的 PostgreSQL 实例，容器内部的 5432 端口通常会映射到宿主机的动态端口。用实例返回的连接信息建立连接，等数据库就绪并执行迁移，再写入一张票并并发预订两次。验收时查询最终库存和订单数，确保两者分别为 0 和 1。
+
 ## 选型与排错
 
 在空白环境同时跑两份测试，确认端口互不冲突。数据库启动并不保证业务表存在。若只验证错误分支，可使用 sqlmock 缩短反馈时间。

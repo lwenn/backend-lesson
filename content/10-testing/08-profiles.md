@@ -8,6 +8,8 @@ summary: CPU 不高但 P99 翻倍，为什么 CPU 火焰图没找到原因？
 
 CPU profile 统计正在消耗处理器的栈。阻塞画像记录等待同步原语的地点，互斥画像归因于导致争用的持锁路径。堆画像区分累计分配和仍存活对象。
 
+假设接口总耗时 200ms，其中 180ms 在等数据库连接。这段等待很少占 CPU，CPU 画像里最大的函数可能只是剩下 20ms 中的 JSON 序列化。即使把序列化成本降到零，也无法回收连接等待的时间。先用请求追踪把计算和等待分开，再选择采样方式。
+
 ## 动手验证
 
 ```sh
@@ -15,6 +17,8 @@ go test ./internal/ticket -bench Reserve -cpuprofile cpu.out -memprofile mem.out
 go tool pprof -top cpu.out
 go tool pprof -top -sample_index=alloc_space mem.out
 ```
+
+先完成上一节的 BenchmarkReserve。top 输出中的 flat 是函数自身承担的样本，cum 还包括它调用的子函数。alloc_space 看累计分配量，换成 inuse_space 观察仍存活的样本。小函数可能几乎不分配，画像很稀疏时可改用包含真实编码工作的基准。
 
 ## 独立练习
 

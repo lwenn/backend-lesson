@@ -28,6 +28,8 @@ ORDER BY event_id;
 
 LEFT JOIN 先匹配，右边没有符合条件的行时补 NULL。对右表做 WHERE 筛选会把这批补出来的行再次过滤。count(*) 统计结果行，count(o.id) 只统计非空订单。
 
+读连接条件时先固定左侧的一行。对场次 1，右侧有一条已出票订单，连接结果保留真实订单号。场次 2 没有匹配项，仍保留左侧的场次编号，右侧所有订单列都为空。这条补出的行会参与分组，因此计数用哪一列直接决定报表数字。
+
 ## 动手验证
 
 ```sql
@@ -36,6 +38,8 @@ SELECT e.id,count(*),count(o.id) FROM events e
 LEFT JOIN orders o ON e.id=o.event_id AND o.status='ISSUED'
 GROUP BY e.id ORDER BY e.id;
 ```
+
+再向第二个 VALUES 加一条场次 2 的 PENDING 订单。即使右表里有相同场次号，状态条件仍使它无法匹配。将状态条件移动到 WHERE 后，过滤会发生在连接结果上。比较两张报表能否区分“没有已出票订单”和“场次根本不存在”。
 
 ## 独立练习
 

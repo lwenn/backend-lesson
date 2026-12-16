@@ -24,6 +24,8 @@ migrate -path migrations -database "$DEMO_DATABASE_URL" up 1
 migrate -path migrations -database "$DEMO_DATABASE_URL" version
 ```
 
+在刚创建的 up 文件里写 `CREATE TABLE currencies (code text PRIMARY KEY)`，在 down 文件写 `DROP TABLE currencies`，两句末尾都加 SQL 结束符。空库执行一次 up 后，版本应为 1，并能查到 currencies 表。版本表记录了工具的执行进度，单独修改已执行过的文件不会让数据库重新执行。
+
 ## 选型与排错
 
 主线 001_init.sql 需先按工具命名规则整理为版本文件。出现 dirty 时核对实际表结构和失败语句，修复后再校准版本。需要 Go 代码迁移可考虑 Goose。

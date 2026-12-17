@@ -3,20 +3,20 @@ id: '1.5'
 title: 搭建 GoTicket API 骨架
 isMilestone: true
 milestoneBadge: 实战 M1
-summary: 把 HTTP 超时配置、分层和路由组织在一起，搭建第一个可扩展的 GoTicket API。
+summary: 把 Gin 路由、结构化日志中间件、三层目录、统一 JSON 响应与 HTTP 超时配置组合成第一个可扩展的 GoTicket API。
 ---
 
 ## 准备与目标
 
-1. **分层解耦**：严格建立 `Handler → Service → Repository` 目录与接口依赖注入，Service 层严禁引入 `*gin.Context`。
-2. **统一响应体与业务错误码**：封装统一的 JSON 响应结构（`code`、`message`、`data`、`request_id`）。
-3. **生产级 HTTP Server**：显式配置 `ReadHeaderTimeout`、`ReadTimeout`、`WriteTimeout` 与 `IdleTimeout`，并暴露 `GET /healthz` 健康检查接口。
+1. **分层解耦**：在你的 `goticket` 工程建立 `internal/handler`、`internal/service`、`internal/repository` 目录并用构造函数装配，**Service 层严禁引入 `*gin.Context`**。
+2. **统一响应体与业务错误码**：封装统一的 `APIResponse`（`code`、`message`、`data`、`request_id`）及错误映射逻辑。
+3. **生产级 HTTP Server**：将路由器作为 `Handler` 交给标准库 `&http.Server{}`，显式配置 `ReadHeaderTimeout`、`ReadTimeout`、`WriteTimeout` 与 `IdleTimeout`，并暴露 `GET /healthz`。
 
-先保证只有健康检查的最小服务能启动。再从一个只读场次接口开始，把解析 ID 的代码放在 Handler，查询规则放进 Service，临时用内存实现 Repository。完成后将仓储替换为数据库实现，保留相同的业务和处理器测试。这样遇到问题能分清是启动、HTTP 绑定还是数据访问出错。
+建议先让只包含 `/healthz` 和结构化请求日志中间件的骨架启动并测通，再从只读的 `GET /api/v1/events/:id` 接口开始，用内存切片暂代仓储实现三层串联（到模块 4 再无缝替换成 PostgreSQL 实现）。
 
 ## Gin 路由与服务端超时
 
-在项目根目录执行 `go get github.com/gin-gonic/gin`，替换入门版 main.go。执行 `go mod tidy` 和 `go run ./cmd/api`。示例只实现健康检查，业务路由与依赖注入由你补全。
+在你的 `goticket` 项目根目录确认已执行 `go get github.com/gin-gonic/gin && go mod tidy`，用下方代码建立可测试的 `newRouter` 与带超时保护的启动入口，再执行 `go run ./cmd/api`：
 
 ```go cmd/api/main.go
 package main
@@ -37,18 +37,36 @@ type APIResponse struct {
 	RequestID string `json:"request_id,omitempty"`
 }
 
-func main() {
+func newRouter(logger *slog.Logger) http.Handler {
 	r := gin.New()
 	r.Use(gin.Recovery())
+	r.Use(func(c *gin.Context) {
+		start := time.Now()
+		c.Next()
+		route := c.FullPath()
+		if route == "" {
+			route = "UNMATCHED"
+		}
+		logger.Info("http_request",
+			"route", route,
+			"status", c.Writer.Status(),
+			"latency_ms", time.Since(start).Milliseconds(),
+		)
+	})
 
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, APIResponse{Code: "OK", Message: "healthy"})
 	})
+	return r
+}
 
-	// 示例 HTTP Server 配置：防止慢连接耗尽资源
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
+	// 使用自定义 http.Server 显式限制各阶段超时，防止慢连接耗尽资源
 	srv := &http.Server{
-		Addr:              ":8080",
-		Handler:           r,
+		Addr:              "127.0.0.1:8080",
+		Handler:           newRouter(logger),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -63,7 +81,7 @@ func main() {
 }
 ```
 
-Gin 路由器能作为 http.Handler 交给标准库 Server。一个负责找到处理函数，另一个负责监听、连接期限和关闭。先用 curl 检查正常路径，再请求未注册的路径。若能收到 404，说明监听和路由分派已经工作，下一步检查方法、分组前缀和路径注册。把构建路由的部分提取为函数，方便后面用 httptest 回归。
+把构建路由抽成独立的 `newRouter` 函数后，既方便本地 `cmd/api` 启动，也能在测试文件里直接传给 `httptest.NewRecorder()` 做接口回归。启动后用 `curl -i http://127.0.0.1:8080/healthz` 验证 200 JSON 响应，再请求一个未注册路径验证 404 和结构化日志输出。
 
 ## 验收清单
 
@@ -73,4 +91,5 @@ Gin 路由器能作为 http.Handler 交给标准库 Server。一个负责找到�
 
 ## 官方参考
 
-- [Go · net/http](https://pkg.go.dev/net/http)
+- [Gin · 官方核心文档](https://gin-gonic.com/en/docs/)
+- [Go · http.Server 超时配置文档](https://pkg.go.dev/net/http#Server)

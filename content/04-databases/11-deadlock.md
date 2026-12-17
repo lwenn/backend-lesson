@@ -4,47 +4,66 @@ title: 死锁、锁顺序与重试
 summary: 组合套票同时锁定 A 场和 B 场，偶尔一笔订单突然失败。
 ---
 
-## 等待环
+## 等待环：为什么加长超时救不了死锁
 
-事务甲持有 A 等待 B，乙持有 B 等待 A。数据库检测环后会中止其中一个事务。加长超时无法消除环。多个资源统一按稳定键排序再锁定可以消除这一类反向依赖。
+当多个事务需要同时锁定两行以上资源，却按相反顺序加锁时，就会形成无法自行解开的等待环：
 
-把正在等待者画在箭头起点、持有锁的人画在终点。若只有乙指向甲，甲仍可以正常结束。增加甲指向乙后，任何一方都要等另一方先结束才能继续，数据库只能中止其中一笔。重试时要从新的事务重新读取库存，因为此前读到的值已经可能失效。
+```text 死锁等待环 (A -> B -> A) 与有序加锁对比
+情况一：反向加锁导致死锁 (SQLSTATE 40P01)
+  会话甲: 持有 Lock(id=1) ──等待──▶ Lock(id=2)
+                                        ▲
+                                     持有 │
+                                        │
+  会话乙: Lock(id=1) ◀──等待── 持有 Lock(id=2)
+  ──▶ 检测成环！PostgreSQL 约 1 秒(deadlock_timeout)后强制中止其中一方
+
+情况二：统一按主键升序加锁 (1 -> 2)
+  会话甲: 持有 Lock(id=1) ──▶ 获取 Lock(id=2) ──▶ COMMIT 释放全部锁
+  会话乙: 等待 Lock(id=1) ──────────────────────▶ 唤醒并继续！
+```
+
+把“等待者”画在箭头起点、“持锁者”画在终点。单向等待（`乙 -> 甲`）只要甲提交就能解开，不算死锁；一旦再出现 `甲 -> 乙` 形成闭合环，两方谁都无法前进，加长 `lock_timeout` 只是白白拖长阻塞时间。唯一根治办法是在所有代码路径里**按稳定键（如主键 ID 升序）统一加锁顺序**，同时在事务层捕获 `40P01` 做整事务重试。
 
 ## 案例推演
 
-在独立 PostgreSQL 练习库执行一次建表，两个 psql 终端连接同一数据库。临时表无法跨会话共享，此处使用独立的练习表。
+在独立 PostgreSQL 练习库执行一次建表，然后用两个 `psql` 终端连接同一数据库（临时表无法跨会话共享，此处使用普通表）。建议先在两个终端执行 `\set VERBOSITY verbose` 以便打印完整 `SQLSTATE`。
 
-```sql
-CREATE TABLE lock_demo(id int PRIMARY KEY);
-INSERT INTO lock_demo VALUES (1),(2);
+```sql 初始化测试表
+CREATE TABLE IF NOT EXISTS lock_demo (id int PRIMARY KEY);
+TRUNCATE lock_demo;
+INSERT INTO lock_demo VALUES (1), (2);
 ```
 
-按下列顺序逐条执行，执行到第 3 步时甲会阻塞，直接切到乙继续。可在 psql 先执行 `\set VERBOSITY verbose` 显示 SQLSTATE。
+按下面时间表逐条执行。执行到第 3 步时会话甲会卡住等待，立刻切到乙继续第 4 步：
 
 | 步骤 | 会话甲 | 会话乙 |
 | --- | --- | --- |
-| 1 | BEGIN | BEGIN |
-| 2 | SELECT * FROM lock_demo WHERE id=1 FOR UPDATE | SELECT * FROM lock_demo WHERE id=2 FOR UPDATE |
-| 3 | SELECT * FROM lock_demo WHERE id=2 FOR UPDATE | 暂不操作 |
-| 4 | 等待 | SELECT * FROM lock_demo WHERE id=1 FOR UPDATE |
-| 5 | ROLLBACK | ROLLBACK |
+| 1 | `BEGIN;` | `BEGIN;` |
+| 2 | `SELECT * FROM lock_demo WHERE id=1 FOR UPDATE;` | `SELECT * FROM lock_demo WHERE id=2 FOR UPDATE;` |
+| 3 | `SELECT * FROM lock_demo WHERE id=2 FOR UPDATE;`（阻塞） | 暂不操作 |
+| 4 | 等待约 1 秒后一方报 `40P01` | `SELECT * FROM lock_demo WHERE id=1 FOR UPDATE;` |
+| 5 | `ROLLBACK;` | `ROLLBACK;` |
 
-每条语句末尾补上分号。数据库会选择一个受害者，不能依赖固定的失败顺序。再让两个会话都先锁 1 后锁 2。甲拿到两把锁后立即提交，乙应在甲提交后继续。
+数据库会随机挑一个代价较低的事务作为“受害者”中止（不能假设总是乙失败）。接着重做一轮验证消除死锁：让甲和乙都先执行 `WHERE id=1 FOR UPDATE` 再执行 `WHERE id=2 FOR UPDATE`，甲提交后乙会自动唤醒继续。演练期间可以另开第三个终端观察锁等待视图：
 
-```sql 第三个会话查看等待关系
-SELECT pid, pg_blocking_pids(pid) AS blockers,
-       now() - xact_start AS age, wait_event, query
+```sql 第三个会话查看阻塞链
+SELECT pid,
+       pg_blocking_pids(pid) AS blockers,
+       now() - xact_start    AS age,
+       wait_event,
+       query
 FROM pg_stat_activity
-WHERE datname = current_database() AND wait_event_type = 'Lock';
+WHERE datname = current_database()
+  AND wait_event_type = 'Lock';
 ```
 
 ## 独立练习
 
-如果只出现长等待，没有 40P01，是否仍可能是锁问题？
+线上监控告警出现大量长达 10 秒的 SQL 等待，但日志里一条 `40P01` 死锁错误都没有，是否代表问题与数据库锁无关？
 
 ## 参考解答
 
-单向阻塞不构成环。用 pg_blocking_pids 查阻塞者及其事务年龄。对死锁受害者回滚并有限重试整笔操作，外部通知放到提交之后，防止重试重复产生副作用。
+依然可能是严重的锁等待！单向阻塞（例如一个长事务或慢批量更新一直占着热点行锁，后面 100 个请求单向排队等待它）不会成环，因此不会触发 `40P01`。应立即用 `pg_blocking_pids(pid)` 找出队头的阻塞者及其事务持续时间 `age`；对确实触发 `40P01` 的死锁受害者，则回滚后从新事务重新读库并在有限次数内重试，且发短信/外部回调必须放在 `COMMIT` 之后避免重复触发副作用。
 
 ## 验收清单
 
@@ -53,4 +72,5 @@ WHERE datname = current_database() AND wait_event_type = 'Lock';
 
 ## 官方参考
 
-- [www.postgresql.org](https://www.postgresql.org/docs/current/explicit-locking.html)
+- [PostgreSQL · 显式锁定与死锁检测](https://www.postgresql.org/docs/current/explicit-locking.html)
+- [PostgreSQL · 事务锁与活动监控](https://www.postgresql.org/docs/current/monitoring-stats.html)

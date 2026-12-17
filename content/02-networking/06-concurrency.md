@@ -1,39 +1,68 @@
 ---
 id: '1.2'
 title: 并发模型与 I/O 机制
-summary: 跟踪一次网络等待，理解 Goroutine 何时让出执行资源，再用有界工作池控制下游压力。
+summary: 从 C10K 问题出发，对比 BIO、NIO、select/poll 与 Linux epoll 多路复用原理，并用有界 Worker Pool 守住下游并发上限。
 ---
 
-## 进程、线程与 Go GMP 调度模型
+## 从 C10K 问题看四种网络 I/O 模型演进
 
-进程有独立地址空间，线程共享进程内存。Go 运行时把待运行的 **G**（goroutine）调度到获得 **P**（逻辑处理器）的 **M**（操作系统线程）上。P 有本地队列，空闲时可以从其他队列窃取工作。`GOMAXPROCS` 约束并行执行 Go 代码的能力。
+早期的服务器（C10K 时代之前）遇到一个大难题：**一台机器如何同时服务 10,000 个在线连接？** 如果为每个连接分配一个操作系统线程，光线程默认栈（几 MB）和内核上下文切换就能把内存与 CPU 吃干抹净。
 
-两个查询都要等待数据库 50ms，各自实际计算只有 2ms。即使只有一个 P，第一个查询等待时，另一个也可以发出请求，两段等待重叠。若工作换成两次各 50ms 的纯计算，一个 P 就需要先后完成约 100ms 的计算。这解释了为什么增加协程数有时能提高吞吐，有时只会拉长排队时间。
+解决这个问题的核心，是把“等网络数据到达”和“真正处理数据”分开。看四种 I/O 模型的演进：
 
-## 阻塞 I/O、非阻塞 I/O 与 Linux epoll
+```text 从 BIO 到 epoll 的演进对比
+1. 阻塞 I/O (BIO):
+   1 个连接 = 1 条 OS 线程死等 Read() ──▶ 1 万连接需要 1 万条线程，切换开销爆炸！
 
-Linux 的 epoll 维护关注的文件描述符集合，就绪时批量返回事件。对支持轮询的网络连接，Go 的 netpoller 让等待 I/O 的协程挂起，运行时可以调度其他工作。一次等待的开销与就绪事件数量有关，注册和删除也有成本。
+2. 非阻塞轮询 (NIO):
+   单线程不断挨个问 1 万个 FD "有数据了吗?" ──▶ 9999 个返回 EAGAIN，死循环空耗 100% CPU！
 
-阻塞读取在没有数据时会让调用线程等待。非阻塞读取可以立刻返回 EAGAIN，表示暂时无数据。反复重试会空耗 CPU。epoll 允许一个线程等待一批连接的就绪通知，事件到来后才重新读取。通知也可能意味着对端已关闭，读取者仍要检查返回字节数和错误。
+3. select / poll (早期多路复用):
+   把 FD 集合打包传给内核一次询问，但有两大致命伤:
+   - select 默认有 1024 个 FD 上限；
+   - 每次调用都要把全量 FD 从用户态拷贝到内核态，返回后还得 O(N) 挨个遍历哪个就绪了！
+
+4. Linux epoll (macOS 对应 kqueue):
+   ┌── 内核用红黑树长期保存关心的 FD（增删 O(log N)，不再每次全量拷贝！）
+   └── 网卡收到数据触发回调，只把【真正就绪】的 FD 放进就绪链表
+       epoll_wait 每次只返回就绪那几十个连接，时间复杂度近乎 O(1)！
+```
+
+`epoll` 通知就绪还有两种触发模式（了解即可，Go 运行时默认使用更高效的边缘触发配合非阻塞循环读）：
+- **水平触发（LT，Level Triggered）**：只要缓冲区里还有未读完的数据，下次 `epoll_wait` 还会继续提醒你（稳妥不易漏）。
+- **边缘触发（ET，Edge Triggered）**：只在状态变化（如无数据变有数据）那一下提醒一次，要求应用必须循环 `Read` 直到返回 `EAGAIN` 为止。
 
 ## 受控并发 · Worker Pool 与 Context 取消
 
-设数据库最多给批任务 8 条连接。一次提交 1000 个订单时，只启动 8 个工作协程，每个协程取出一项、完成、再取下一项。输入通道设为 16 只能限制等待接收的数量，正在运行的任务数由工作协程数决定。单独给通道加缓冲并不能限制已经启动的 goroutine。
+虽然借助底层 `epoll` 和 Goroutine（详见[模块一 GMP](#read/scheduler)）我们能轻松同时挂起几万个连接，但**下游数据库允许的并发连接数是硬上限**（例如只给批任务分配 8 条连接）。如果一次来 1000 个任务直接并发开 1000 个 Goroutine 去抢数据库，连接池会瞬间爆掉。
 
-下面的代码针对已经放进内存的一批任务，所以通道按整批长度分配并在启动 Worker 前填满。并发上限由 concurrency 控制。若改为读取持续到达的任务，要先启动消费者，再让生产者向小缓冲通道发送。否则生产者会在缓冲区装满时卡住，根本执行不到启动消费者的代码。
+工程上使用**固定数量 Worker Pool（有界工作池）**控制真实并发数。切记：**给 Channel 加缓冲容量（如 `make(chan int, 16)`）只限制“排队长度”，真正决定同时执行多少个任务的，是启动了几个 Worker 协程**。
 
-```go internal/worker/pool.go
-package worker
+```go main.go
+package main
 
 import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 )
+
+func handleJob(ctx context.Context, id int) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(30 * time.Millisecond): // 模拟一次受控的数据库/网络耗时
+		return nil
+	}
+}
 
 // ProcessBatch 使用固定数量 Worker 并发处理任务，支持 Context 超时取消
 func ProcessBatch(ctx context.Context, jobs []int, concurrency int) error {
-	if concurrency < 1 { return fmt.Errorf("invalid concurrency") }
+	if concurrency < 1 {
+		return fmt.Errorf("invalid concurrency")
+	}
+	// 本批任务已全在内存，可先按长度建队列填满并关闭；若改为流式到达任务，必须先起消费者再入队！
 	jobCh := make(chan int, len(jobs))
 	for _, j := range jobs {
 		jobCh <- j
@@ -50,10 +79,10 @@ func ProcessBatch(ctx context.Context, jobs []int, concurrency int) error {
 			for {
 				select {
 				case <-ctx.Done():
-					return // 上游超时或取消，选中取消分支后退出
+					return // 优先感知取消退出
 				case job, ok := <-jobCh:
 					if !ok {
-						return
+						return // 所有任务已处理完
 					}
 					if err := handleJob(ctx, job); err != nil {
 						select {
@@ -76,19 +105,31 @@ func ProcessBatch(ctx context.Context, jobs []int, concurrency int) error {
 	}
 }
 
-func handleJob(ctx context.Context, id int) error {
-	// 实际 I/O 或计算逻辑
-	return nil
+func main() {
+	jobs := make([]int, 20)
+	for i := range jobs {
+		jobs[i] = i + 1
+	}
+
+	// 1. 4 个 Worker 处理 20 个各耗时 30ms 的任务：约 150ms 全部完成
+	start := time.Now()
+	fmt.Println("normal:", ProcessBatch(context.Background(), jobs, 4), "elapsed:", time.Since(start))
+
+	// 2. 传入 50ms 短超时，验证工作池会及时中止未开始任务
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	fmt.Println("timeout:", ProcessBatch(ctx, jobs, 4))
 }
 ```
 
-本例只保存第一个错误，遇错的 Worker 会退出，其他 Worker 仍可继续。若希望首错即通知所有任务停止，可使用带取消的派生 Context，或给 errgroup 设置并发上限。取消和任务同时就绪时 select 可能选择任一分支，因此 handleJob 也要响应取消。
+保存为 `main.go` 即可直接 `go run main.go` 运行。若业务要求“只要任意 1 个子任务失败就立即中止其余所有 Worker”，可以把 `ctx` 包装为 `context.WithCancel`，或使用标准扩展库 `golang.org/x/sync/errgroup` 的 `WithContext` + `g.SetLimit(concurrency)`。
 
 ## 容易忽略的细节
 
-- 在发送与接收处都考虑取消。阻塞的数据库调用也要传入 Context。试着传入一个已取消的 Context，检查工作池是否按预期退出。
-- 记录容器 CPU 配额、运行时版本与实际 GOMAXPROCS，再解释调度延迟。
+- 在 `select` 中，当 `ctx.Done()` 与 `jobCh` 同时就绪时，Go 会随机挑选分支进入，因此 `handleJob` 内部本身也必须接收并响应 `ctx`（例如传给数据库 `QueryContext`），才能真正避免无效执行。
+- 容器环境内同时关注宿主机分配的 CPU 配额与实际 `GOMAXPROCS`，避免计算与调度争用。
 
 ## 官方参考
 
-- [Go · 竞态检测](https://go.dev/doc/articles/race_detector)
+- [Linux man-pages · epoll(7) I/O 事件通知机制](https://man7.org/linux/man-pages/man7/epoll.7.html)
+- [Go · sync/errgroup 受控并发扩展包](https://pkg.go.dev/golang.org/x/sync/errgroup)

@@ -1,6 +1,6 @@
 ---
 title: Go 与工程基础
-summary: 模块、错误处理、并发模型与本地环境
+summary: 语法速览、模块、接口、错误链、并发原语与本地环境
 icon: terminal
 tone: green
 quiz:

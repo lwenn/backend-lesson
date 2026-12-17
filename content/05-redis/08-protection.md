@@ -4,51 +4,95 @@ title: 多级缓存与异常防护
 summary: 区分查不存在的场次、同一热点集中失效和大量键同时到期。对每一种情况设计独立实验。
 ---
 
-## L1 + L2 多级缓存与三大异常防护
+## L1 + L2 多级缓存架构与三大异常对照
 
-面对极高 QPS 的热点数据（如秒杀商品详情、全局配置），即使访问 Redis 也会打满网卡带宽。此时引入 **L1 本地内存缓存（如 Ristretto / BigCache）+ L2 Redis**：请求先查本机内存，未命中再查 Redis，最后回源 DB。同时必须防住三大经典异常：**缓存穿透**（查不存在的 ID → 缓存短时 Null 值或前置布隆过滤器）、**缓存击穿**（单个热点 Key 过期瞬间高并发打穿 DB → 使用 Go `singleflight` 合并并发回源请求）、**缓存雪崩**（大量 Key 同时过期 → 在基础 TTL 上增加随机抖动值）。
+面对开票瞬间每秒数十万次的查询请求（如爆款场次详情），哪怕全走 Redis，单台缓存节点的千兆/万兆网卡也会迅速被打满。此时需在应用进程内存引入 **L1 本地缓存**，与 **L2 Redis 集群**组成多级防护：
 
-跟踪 100 个同时到达的请求。若都查同一个过期场次，singleflight 可让同一进程内重叠的请求共享一次加载结果。若每个请求的场次编号都不同，就没有可合并的工作。缓存空结果只能帮助重复查询相同的不存在编号。若许多真实场次恰好同时到期，应该把到期时刻打散并限制回源并发。
+```text L1 本地缓存 + L2 Redis 多级缓存请求流
+请求 ──▶ L1 进程内缓存 (Ristretto/BigCache, 极短 TTL 如 10~30s)
+           │ (Miss)
+           ▼
+         L2 Redis 集群 (较大 TTL + 随机抖动)
+           │ (Miss / redis.Nil)
+           ▼
+         Singleflight 进程内合并 ──▶ 限流并发信号量 ──▶ PostgreSQL 数据库
+```
+
+使用多级缓存时，必须分清三种完全不同的缓存异常，避免用错药方：
+
+| 异常类型 | 触发原因 | 常见误区 | 正确防护方案 |
+| --- | --- | --- | --- |
+| **缓存穿透** | 查询**根本不存在**的 ID（如恶意刷 `-1` 或随机 UUID），L1/L2 永远未命中直打 DB | 以为加 `singleflight` 就行（每个随机 ID 都不同，根本合并不了！） | 入口参数格式校验 + 缓存短时**空对象哨兵**（对重复恶意 ID 有效）+ 前置**布隆过滤器**（拦截大量不同随机 ID） |
+| **缓存击穿** | **单个超级热点 Key** 过期瞬间，成千上万并发同时发现 Miss 冲向 DB | 只靠短 TTL 无法避免过期瞬间并发 | 使用 Go `singleflight` 让同进程同 Key 回源合并成 1 次 + 热点 Key 逻辑过期异步续期 |
+| **缓存雪崩** | **大批 Key 在同一秒集体到期**，或 Redis 集群整片宕机 | 所有预热数据写死同一个固定 `TTL = 10m` | 基础 TTL 上增加随机抖动（`+ 0~60s`）+ L1 本地兜底 + DB 回源并发信号量保护与熔断降级 |
+
+## 生产级防击穿与防穿透代码实现
+
+编写 Go 缓存层代码时，有两个最容易踩的坑：
+1. **不能把 Redis 网络超时误判成缓存 Miss**：必须严格用 `errors.Is(err, redis.Nil)` 区分“键确实不存在”和“Redis 连接故障”。后者一旦直接无限制放行回源，雪崩瞬间就会压垮数据库！
+2. **用明确哨兵标记空对象，并在 `singleflight` 内部二次检查缓存**：防止队列里的并发协程重复读库，同时避免把内部空哨兵当成真实 JSON 返回给业务层。
 
 ```go internal/cache/singleflight.go
 package cache
 
 import (
+	"bytes"
 	"context"
-	"math/rand"
+	"errors"
+	"math/rand/v2"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/singleflight"
 )
 
+var (
+	ErrNotFound    = errors.New("resource not found")
+	emptySentinel  = []byte("__EMPTY__")
+)
+
 type ProductCache struct {
 	rdb *redis.Client
-	sf  singleflight.Group // 同一进程内，相同 Key 的并发回源请求只放行 1 个到 DB
+	sf  singleflight.Group
 }
 
-func (c *ProductCache) GetProduct(ctx context.Context, id string, loadFromDB func() ([]byte, error)) ([]byte, error) {
-	key := "product:" + id
+func (c *ProductCache) GetEvent(ctx context.Context, id string, loadFromDB func(context.Context) ([]byte, error)) ([]byte, error) {
+	key := "event:detail:" + id
 
-	// 1. 查 Redis
+	// 1. 先查 L2 Redis，严格区分 redis.Nil 与底层网络错误
 	val, err := c.rdb.Get(ctx, key).Bytes()
 	if err == nil {
+		if bytes.Equal(val, emptySentinel) {
+			return nil, ErrNotFound
+		}
 		return val, nil
 	}
+	if !errors.Is(err, redis.Nil) {
+		// Redis 出现连接或超时故障：生产环境应降级走有并发上限保护的 DB 通道或直接熔断
+		return nil, err
+	}
 
-	// 2. 未命中时，使用 Singleflight 防缓存击穿
+	// 2. 确定是缓存缺失，使用 Singleflight 合并同进程内同 Key 的并发回源
 	res, err, _ := c.sf.Do(key, func() (any, error) {
-		data, dbErr := loadFromDB()
+		// 双重检查：上一个刚刚结束的请求可能已经顺手回填了 Redis
+		if cached, retryErr := c.rdb.Get(ctx, key).Bytes(); retryErr == nil {
+			if bytes.Equal(cached, emptySentinel) {
+				return nil, ErrNotFound
+			}
+			return cached, nil
+		}
+
+		data, dbErr := loadFromDB(ctx)
 		if dbErr != nil {
 			return nil, dbErr
 		}
-		if data == nil {
-			// 防缓存穿透：空结果缓存 60 秒
-			_ = c.rdb.Set(ctx, key, "null", 60*time.Second).Err()
-			return []byte("null"), nil
+		if len(data) == 0 {
+			// 防缓存穿透：空对象哨兵仅缓存较短时间（如 60 秒）
+			_ = c.rdb.Set(ctx, key, emptySentinel, 60*time.Second).Err()
+			return nil, ErrNotFound
 		}
-		// 防缓存雪崩：基础 10 分钟 + 0~60 秒随机抖动
-		ttl := 10*time.Minute + time.Duration(rand.Intn(60))*time.Second
+		// 防缓存雪崩：10 分钟基础 TTL + 0~60 秒随机抖动
+		ttl := 10*time.Minute + time.Duration(rand.IntN(60))*time.Second
 		_ = c.rdb.Set(ctx, key, data, ttl).Err()
 		return data, nil
 	})
@@ -59,20 +103,13 @@ func (c *ProductCache) GetProduct(ctx context.Context, id string, loadFromDB fun
 }
 ```
 
-这段代码把所有 Redis 读取错误都接到了回源逻辑。实际接入时应区分 redis.Nil 和连接错误。前者可以按普通缺失加载，后者可能意味着整个缓存不可用。此时要限制总回源并发，单靠合并相同键无法保护数据库。还应在合并函数内再次检查缓存，以免上一个请求已经完成回填。
+## 容易忽略的细节与练习
 
-## 热 Key 与大 Key 治理
-
-大 Key 要看值的字节数、操作复杂度和网络开销，避免一次性读取超大集合。热 Key 要看访问集中度。使用 LFU 策略时可用 redis-cli --hotkeys 辅助采样，结合业务埋点验证。singleflight 只合并同进程内的同键请求。
-
-假设 10 万次请求里，8 万次命中本地缓存，余下 2 万次中又有 1.8 万次命中 Redis。即便第二层命中率是 90%，数据库仍会收到 2000 次请求。某一批实例同时重启时，本地命中率突然降为零，因此发布时也要关注 Redis 和数据库的瞬时负载。
-
-## 容易忽略的细节
-
-- 使用 L1 本地缓存时，多实例间的数据一致性可通过 Redis Pub/Sub 广播失效消息来通知各节点主动剔除本地缓存，并设置较短的本地 TTL（如 30 秒）兜底。
-- 假设节点 B 在广播期间重启了订阅连接，它就可能错过这次更新。让 B 在订阅恢复后继续读取同一个键，记录最后一次读到旧值的时间，用这个时间衡量本地过期策略是否符合业务要求。
+- **L1 本地缓存一致性与冷启动**：多实例使用 L1 缓存时，更新数据后可通过 Redis `Pub/Sub` 广播失效消息主动剔除各节点本地键，并保留短本地 TTL（如 30 秒）应对网络抖动漏收广播；滚动发布多台实例同时重启时，L1 命中率清零会瞬间把大量流量推向 L2 Redis，需做好预热或分批发布。
+- **思考练习**：假如业务有 10 万 QPS，其中 8 万次命中 L1 本地缓存，剩余 2 万次中 L2 Redis 命中率为 90%。算一算最终打到数据库上的回源 QPS 是多少？如果全部 10 个应用实例在同一秒一起重启，会对 Redis 和 DB 造成什么冲击？
 
 ## 官方参考
 
-- [Redis · 内存淘汰](https://redis.io/docs/latest/develop/reference/eviction/)
-- [Redis · 持久化](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
+- [Go pkg · singleflight 并发请求合并](https://pkg.go.dev/golang.org/x/sync/singleflight)
+- [Go pkg · go-redis 客户端文档](https://pkg.go.dev/github.com/redis/go-redis/v9)
+- [Redis · 客户端缓存与多级缓存模式](https://redis.io/docs/latest/develop/use/client-side-caching/)

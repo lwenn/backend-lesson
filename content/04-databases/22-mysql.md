@@ -5,18 +5,30 @@ summary: 沿着「按用户查最近 20 笔订单」这条 SQL，对照 PostgreS
 extra: true
 ---
 
-## 从一条订单查到一整页
+## 聚簇索引与二级索引回表路径
 
-InnoDB 通常以主键组织聚簇索引，叶子记录存放行数据。二级索引叶子携带主键，查询缺失列时还要回到聚簇索引。选择较短的主键能降低多个二级索引的成本。
+在 PostgreSQL 中，表数据保存在独立的堆表（Heap）里，所有 B+ 树索引都指向物理地址 `ctid`；而在 MySQL 的 **InnoDB** 存储引擎中，数据本身就是按照**主键顺序**存放在一颗 B+ 树里的——这棵主树叫**聚簇索引（Clustered Index）**，它的叶子节点直接存放整行记录。
 
-| 问题 | PostgreSQL | MySQL · InnoDB |
+至于在普通列上建的二级索引（如 `(user_id, created_at DESC, id DESC)`），叶子节点里存的不是物理行指针，而是**对应的主键值**。因此查不在索引里的列（如 `note`）时，InnoDB 必须先查二级索引拿到 `id`，再去聚簇索引走一遍树搜索（称为**回表**）：
+
+```text InnoDB 聚簇索引与二级索引回表示意图
+1. 查询覆盖列 (SELECT id, created_at): 只走二级索引 idx_user_time (Covering Index)
+   二级索引树: [(user_id=7, 18:00, pk=105)] ──▶ 已包含 id 与 created_at，直接返回！
+
+2. 查询非覆盖列 (SELECT id, created_at, note): 必须回表聚簇索引
+   二级索引树: [(user_id=7, 18:00, pk=105)] ──拿到主键 pk=105──┐
+                                                                ▼
+   聚簇索引树 (按 id 组织): ... ──▶ 叶子 [id=105 | user_id=7 | created_at | note='seat A']
+```
+
+正因为所有二级索引都要冗余存储一份主键值，InnoDB 表的主键应尽量紧凑有序（如自增 `BIGINT`），使用宽大的随机字符串（如 36 字节随机 UUID）会让全部二级索引成倍膨胀并引发页分裂。
+
+| 对比维度 | PostgreSQL | MySQL · InnoDB |
 | --- | --- | --- |
-| 读取整行 | 一般从索引定位堆元组 | 按主键遍历聚簇索引 |
-| 默认隔离级别 | 读已提交 | 可重复读 |
-| 定位慢查询 | EXPLAIN (ANALYZE, BUFFERS) | EXPLAIN ANALYZE，观察 actual rows 与 loops |
-| 查看历史版本 | 堆中的多个元组版本 | 沿 undo 链重建可见版本 |
-
-假设二级索引按用户和时间排序。找到用户 7 的最近订单后，索引项中已经包含主键，因此只返回时间和 ID 可以直接从索引得到。再要求返回备注时，通常要用每个主键去聚簇索引找到完整记录。主键越宽，每个二级索引保存这些标识所占的空间也越大。
+| 整行存储与寻址 | 所有索引统一指向堆表 `ctid(页, 槽)` | 行数据直接存于主键聚簇索引；二级索引存主键值 |
+| 默认隔离级别 | `READ COMMITTED`（读已提交） | `REPEATABLE READ`（可重复读，配合间隙锁） |
+| 慢查询分析 | `EXPLAIN (ANALYZE, BUFFERS)` | `EXPLAIN ANALYZE`（树形展示 `actual time` 与 `loops`） |
+| 历史版本实现 | 堆内多版本元组（靠 `VACUUM` 回收） | `undo log` 回滚段链（靠 `purge` 线程清理） |
 
 ## 在本机准备练习库
 
@@ -35,7 +47,7 @@ docker exec -it gt-mysql mysql -uroot -p goticket_lab
 
 ## 建一张独立的销售表
 
-用空白 MySQL 练习库，固定使用 InnoDB。第一条查询需要用户、时间和订单号，第二条还要读备注。检查执行树，解释两次访问路径为什么可能不同。
+用空白 MySQL 练习库，固定使用 InnoDB。第一条查询只取索引中已有的 `id` 与 `created_at`（可走覆盖索引免回表），第二条额外要求读取 `note`（必须回表）。检查执行树，解释两次访问路径的差异：
 
 ```sql MySQL 8.4 · sales.sql
 CREATE TABLE sales (
@@ -47,29 +59,31 @@ CREATE TABLE sales (
 ) ENGINE=InnoDB;
 
 INSERT INTO sales(user_id, created_at, note)
-VALUES (7,NOW(6),'seat A'),(7,NOW(6),'seat B'),(8,NOW(6),'seat C');
-EXPLAIN ANALYZE SELECT id, created_at FROM sales
- WHERE user_id=7 ORDER BY created_at DESC,id DESC LIMIT 20;
-EXPLAIN ANALYZE SELECT id, created_at, note FROM sales
- WHERE user_id=7 ORDER BY created_at DESC,id DESC LIMIT 20;
+VALUES (7, NOW(6), 'seat A'), (7, NOW(6), 'seat B'), (8, NOW(6), 'seat C');
+
+EXPLAIN ANALYZE
+SELECT id, created_at FROM sales
+WHERE user_id = 7 ORDER BY created_at DESC, id DESC LIMIT 20;
+
+EXPLAIN ANALYZE
+SELECT id, created_at, note FROM sales
+WHERE user_id = 7 ORDER BY created_at DESC, id DESC LIMIT 20;
 ```
 
-在两份执行计划中找实际行数、循环次数和是否出现覆盖索引读取。先比较同一批数据，再扩大样本。若查询只返回 20 行却扫描数万行，应继续观察用户过滤条件能否在索引中提前缩小范围。
+在两份执行计划中找出实际行数、循环次数，并用 `EXPLAIN` 确认 `Extra` 列是否出现 `Using index`（覆盖索引）。若表只有 3 行，优化器可能直接扫描全表，可自行用循环或递归 CTE 扩充到数万行再执行 `ANALYZE TABLE sales;` 复测。
 
 ## 一笔提交涉及哪些日志
 
-用 undo 解释回滚和历史版本，用 redo 解释崩溃后重做已记录的修改，用 binlog 解释复制和按时间点恢复。把备份恢复到另一个本地库，再比较表行数与校验结果。
-
-一笔订单尚未提交时，其他快照可能要查看更新前的余票。若进程在提交后崩溃，恢复又需要知道已经发生了哪些页面修改。复制端则要知道应应用哪些变更。这三个不同的读取者分别解释了为什么需要不同用途的日志。
+用 `undo` 解释事务回滚和一致性读历史版本，用 `redo` 解释崩溃后重做已修改的数据页，用 `binlog` 解释主从复制和按时间点恢复。三者各自的职责与协同机制将在[下一课](#read/innodb-logs)深入拆解。
 
 ## 容易忽略的细节
 
-- 三行数据可能让优化器直接扫描全表。扩大样本并更新统计信息，比较读取的行数，不能只看是否出现索引名。
-- 如果表只占一个数据页，顺序读完可能比查索引再回表更便宜。用同一批数据分别查询稀有值和常见值，记录两次计划中预计返回的行数，再核对实际分布。
+- 三行极小样本很容易让优化器直接选全表扫描（`Table scan`）。扩大样本并更新统计信息后，再分别查询稀有 `user_id` 和热门 `user_id` 对比执行树，观察扫描行数与实际耗时差异。
+- 在 InnoDB 中，如果一张表没有显式声明主键，引擎会自动选第一个非空唯一索引或隐式生成 6 字节隐藏 `ROW_ID` 作为聚簇键——建表时务必显式声明有明确序的 `PRIMARY KEY`。
 
 ## 官方参考
 
-- [MySQL · 事务隔离](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html)
-- [InnoDB · 锁](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking.html)
-- [MySQL · EXPLAIN](https://dev.mysql.com/doc/refman/8.4/en/using-explain.html)
-- [MySQL · Docker 部署](https://dev.mysql.com/doc/refman/8.4/en/docker-mysql-getting-started.html)
+- [MySQL · 事务隔离级别](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html)
+- [MySQL · InnoDB 索引与锁机制](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking.html)
+- [MySQL · EXPLAIN 执行计划](https://dev.mysql.com/doc/refman/8.4/en/using-explain.html)
+- [MySQL · Docker 快速部署](https://dev.mysql.com/doc/refman/8.4/en/docker-mysql-getting-started.html)

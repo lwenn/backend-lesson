@@ -1,37 +1,45 @@
 ---
 id: helm-check
 title: 模板渲染与配置漂移
-summary: Chart 在测试环境能安装，换到生产配置后却多了错误的端口。
+summary: Chart 在默认配置能安装，覆盖环境参数后为什么端口或资源配额出错？
 ---
 
-## 检查最终清单
+## 检查最终渲染清单
 
-模板值经历默认配置、多份覆盖文件和命令行覆盖。类型也会影响渲染。用 values.schema.json 约束类型及范围，用离线渲染审查实际资源对象。
+Helm 渲染出的最终配置往往叠加了 `values.yaml` 默认值、环境覆盖文件（如 `values-lab.yaml`）以及命令行 `--set` 参数。类型转换或局部覆盖很容易悄悄改变预期：例如在覆盖文件中只改了容器 `port: 8081`，却没有让 Go 二进制实际监听 `8081`，结果渲染出来的 Pod 已就绪端口声明与 Service `targetPort: http` 仍指向 `8081`，而进程依然监听在 `8080`，造成连接被拒。
 
-将 Helm 视为生成 Kubernetes 对象的一道构建步骤。默认端口是 8080，若覆盖文件只修改容器声明，却没有修改应用真正监听的地址，就会出现 Pod 已启动但 Service 无法连接的情况。审查时把应用监听、探针端口、Service 的 targetPort 三处一起追踪。
+工程上应当把 Helm 渲染视为交付流水线的一道**构建与静态审查步骤**：用 `values.schema.json` 校验必填字段与类型范围，再通过离线 `helm template` 对比不同配置渲染出的真实 Kubernetes 清单差异。
 
-## 动手验证
+## 动手验证：对比默认 values 与 values-lab 渲染差异
 
-```sh
-# 假设当前目录含已编写的 Chart 与两份练习配置
-helm lint ./deploy/charts/goticket -f values-test.yaml
-helm template ticket ./deploy/charts/goticket -f values-test.yaml > test.yaml
-helm template ticket ./deploy/charts/goticket -f values-prod.yaml > prod.yaml
-diff -u test.yaml prod.yaml
+沿用上一课在 `deploy/charts/goticket` 创建的 `values.yaml`（默认 1 副本）和 `values-lab.yaml`（覆盖为 2 副本），使用相同的 release 名称 `demo` 离线渲染两份清单并执行 `diff -u`：
+
+```sh 对比默认配置与 lab 环境渲染产物
+chart=./deploy/charts/goticket
+
+helm lint "$chart"
+helm lint "$chart" -f "$chart/values-lab.yaml"
+
+helm template demo "$chart" > /tmp/goticket-default.yaml
+helm template demo "$chart" -f "$chart/values-lab.yaml" > /tmp/goticket-lab.yaml
+
+# 注意：存在差异时 diff 返回退出码 1，这是预期行为
+diff -u /tmp/goticket-default.yaml /tmp/goticket-lab.yaml || true
 ```
 
-本例只做本地渲染。使用相同 release 名，差异就集中在环境配置上。diff 的退出码 1 表示存在差异，审查这些差异是否完全属于预期，避免把合法的副本差异误判为工具执行失败。
+使用相同 release 名时，`diff -u` 会把全部噪音过滤掉，只高亮环境覆盖引起的真实变化（例如 `replicas: 1` 变为 `replicas: 2`）。如果 diff 输出中意外出现 Service 名称变化、端口映射错位或 `selector` 被改写，必须在提交到集群前立刻拦截。
 
-做一轮有意的错误配置实验。把本地对照文件的 port 设为 8081，确认渲染后的容器端口也发生变化。若二进制仍固定监听 8080，清单虽然可以通过语法检查，按端口名发起的探针却无法连通实际进程。恢复配置后重新渲染并核对。
+接着做一轮有意破坏配置的对照实验：临时用命令行覆盖 `--set port=8081` 重新渲染，观察 Deployment 的 `containerPort` 与探针引用的命名端口 `http` 如何同步改变；随后恢复参数重新渲染并确认与预期一致。
 
 ## 独立练习
 
-lint 成功能否保证集群支持所用 API、镜像能拉取、探针能返回成功？哪些差异应阻止发布？
+`helm lint` 和 `helm template` 全部成功，能否保证清单在目标集群上一定安装成功？审查 `diff -u` 时，哪些字段发生非预期改动必须阻止发布？
 
 ## 参考解答
 
-离线工具无法验证所有运行前提。核对 selector、Service 端口、资源上限、镜像摘要和权限。在受控测试集群补做服务端试运行与实际就绪验证，渲染文件避免包含真实密钥。
+离线检查无法验证集群支持哪些 API 版本、节点是否存有镜像、密钥是否存在或探针能否真正通过。审查差异时，一旦发现 `selector.matchLabels`、Service `port/targetPort`、资源上限或关键环境变量出现非预期变更，就必须阻止发布；在入库前还应补充集群服务端预演（`kubectl apply --dry-run=server`）并确保渲染输出绝不泄露真实密钥。
 
 ## 官方参考
 
-- [helm.sh](https://helm.sh/docs/chart_template_guide/)
+- [Helm · Chart 模板开发指南](https://helm.sh/docs/chart_template_guide/)
+- [Helm · 使用 Schema 约束 values 类型](https://helm.sh/docs/topics/charts/#schema-files)

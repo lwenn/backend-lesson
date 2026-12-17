@@ -4,34 +4,77 @@ title: 连接池预算与池耗尽
 summary: 应用扩容后数据库突然拒绝连接，问题出在每个副本的默认池大小。
 ---
 
-## 从数据库上限倒推
+## 为什么不能每个请求新建连接，也不能开得太大
 
-连接池维护一组可以反复借用的数据库连接。一次查询取得连接，执行、读取结果并归还。当所有连接都被借出，新的请求会先在应用内等待，甚至还没发出 SQL 就已超时。若事务里夹着远程调用，等待外部响应的时间也会占用这条连接。
+每建立一条 PostgreSQL 连接，不仅要走 TCP 三次握手（若启用 TLS 还要外加几毫秒握手），PostgreSQL 服务端还会为每条连接派生一个独立的后台进程（Backend Process），额外消耗数 MB 到十几 MB 内存并加剧 CPU 上下文切换。因此应用进程启动时必须创建一个长驻**连接池**，由所有请求复用。
 
-总连接 120，运维预留 20，后台任务预留 20，交易 API 只剩 80。按发布期间最大 8 个实例计算，每实例最多 10 条。连接从 Acquire 到 Release 的整段时间都计入占用。
+```text 连接池借还生命周期与耗尽排队示意
+API 请求 ──▶ pool.Acquire() ──▶ [借出连接 1..10] ──▶ 执行 SQL ──▶ Release()
+                  │
+                  └─ 当 10 条全忙时: 新请求进入等待队列 ──▶ 超过 ctx 超时报 pool wait timeout
+                  (若事务里夹带外部 HTTP 调用，占用时长会从几毫秒拉长到几百毫秒!)
+```
+
+同时，连接池绝不是越大越好。假设数据库 `max_connections = 120`，从全局上限倒推单实例预算：
+
+- 运维诊断与监控预留：`20` 条
+- 后台异步 Worker 预算：`20` 条
+- 留给交易 API 的总预算：`120 - 20 - 20 = 80` 条
+- 滚动发布峰值最多同时存活 `8` 个 API 实例，则每个实例上限为：`80 / 8 = 10` 条。
+
+如果每个实例随便按默认值或拍脑袋设成 `30` 或 `50`，只要发布期间扩容或流量冲高，数据库瞬间就会报 `FATAL: sorry, too many clients already`。
 
 ## 动手验证
 
-```go
-cfg, err := pgxpool.ParseConfig(dsn)
-if err != nil { return err }
-cfg.MaxConns = 10
-pool, err := pgxpool.NewWithConfig(ctx, cfg)
-if err != nil { return err }
-defer pool.Close()
-return pool.Ping(ctx)
+下面用 `pgxpool` 演示按预算配置单实例 `MaxConns = 10`，并通过 `pool.Stat()` 观测连接池运行指标（真实服务应在进程启动时创建并全局复用一个 `*pgxpool.Pool`）：
+
+```go internal/db/pool_check.go
+package db
+
+import (
+	"context"
+	"log"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func CheckPoolBudget(ctx context.Context, dsn string) error {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return err
+	}
+	cfg.MaxConns = 10 // 80 总预算 / 最多 8 个 API 副本 = 10
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	if err := pool.Ping(ctx); err != nil {
+		return err
+	}
+	stat := pool.Stat()
+	log.Printf("acquired=%d idle=%d max=%d acquire_wait=%s",
+		stat.AcquiredConns(), stat.IdleConns(), stat.MaxConns(), stat.AcquireDuration())
+	return nil
+}
 ```
 
-片段用一次 Ping 验证配置，退出时关闭池。真实服务应在启动时建池，整个进程共享。观察 pool.Stat 的 AcquiredConns 和累计 AcquireDuration 的区间增量。借出数长期达到上限时，检查忘记关闭的 Rows、未结束的事务和慢查询，再决定是否扩容。
+排查线上连接池打满时，优先盯紧三个信号：`AcquiredConns` 是否长期贴近 `MaxConns`、单位时间内 `AcquireDuration` 增量是否飙升，以及代码里是否漏调了 `rows.Close()` 或 `defer tx.Rollback(ctx)` 导致连接只借不还。
 
 ## 独立练习
 
-每秒 400 请求，每次持有连接 40ms，平均占几条？如果事务里多等支付回调 300ms 呢？
+根据排队论（利特尔法则 `L = λ × W`）：
+1. 若系统每秒处理 `400` 个数据库请求，每次持有连接 `40ms`，平均同时占用多少条连接？
+2. 如果开发不小心在事务里多等了一次 `300ms` 的支付回调，平均占用连接数会涨到多少？
 
 ## 参考解答
 
-平均从 16 条升到 136 条，超过总预算。缩短持有时间，检查 Rows.Close 和事务结束，再观测 Acquire 等待。增加池容量可能让排队从应用转移到数据库。
+1. `400 req/s × 0.04 s = 16` 条连接，完全在 `80` 条总预算内。
+2. 持有时间变成 `340ms`，平均需要 `400 × 0.34 = 136` 条连接，直接击穿数据库 `80` 条可用上限。根治方法不是盲目调大 `MaxConns`（只会把排队压力转移到数据库 CPU/锁上），而是把外部 RPC 移出事务与连接生命周期，并严格清理未关闭的 `Rows` 与慢 SQL。
 
 ## 官方参考
 
-- [pkg.go.dev](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool)
+- [Go pkg · pgxpool 连接池配置与指标](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool)
+- [PostgreSQL · 并发连接与资源配置](https://www.postgresql.org/docs/current/runtime-config-connection.html)

@@ -7,46 +7,105 @@ extra: true
 
 ## 把检索目的写进字段类型
 
-text 分词后匹配，keyword 保留精确值，日期和金额使用能表达范围的类型。一个标题可以同时建分词和原始值子字段。聚合优先使用可按文档读取的 doc values。
+`text` 分词后进入倒排索引，适合模糊与全文搜索；`keyword` 不分词、保留完整原始字符串，默认开启 `doc_values` 列式正排存储，用于精确筛选、排序与聚合；日期和金额使用 `date` 与整数类型，便于范围过滤与数值比较。
 
-假设标题为 Go Live，希望输入 live 能命中，又希望汇总时整个 Go Live 只算一个标题。前一种要对标题做切分、规范化，后一种要保留完整字符串。可以让同一个输入字段产生两个索引表示，避免业务写入时维护两份相同内容。
+假设演出的 `title` 为 `"Go Live"`，业务上既希望买家搜 `"live"` 时能召回，又希望运营统计时整个 `"Go Live"` 作为一个完整标题聚合计数。可以在映射里给同一个字段定义多字段（`fields`）：写入文档时只需传一次 `title`，Elasticsearch 会自动生成分词后的 `title` 和保留原文的 `title.raw`。
 
-## 动手验证
+## 动手验证：text 倒排 vs keyword 列存
 
-```json
-{"mappings":{"properties":{"title":{"type":"text","fields":{"raw":{"type":"keyword"}}},"city":{"type":"keyword"},"price_cents":{"type":"long"},"starts_at":{"type":"date"}}}}
-```
+下面这份 Mapping 为演出索引定义了四种典型字段语义，在 Kibana Dev Tools 中提交即可创建结构清晰的 `demo-shows-v1` 索引：
 
-下面的 title.raw 是 title 的多字段定义，写入文档时只需传入 title。查询词项时检索引由词找到文档，按城市聚合时则要从每条命中文档找到对应城市。doc values 正是为后一个方向准备的列式表示。价格用最小货币单位保存为整数，便于做数值比较。
-
-## 实验：用两条文档复核映射
-
-在本地练习集群的 Kibana Dev Tools 中，先用 PUT demo-shows-v1 和上面的 JSON 建立新索引。随后逐段执行以下请求。refresh=wait_for 使写操作等到文档可检索，便于复现实验。
-
-```text
-PUT demo-shows-v1/_doc/1?refresh=wait_for
-{"title":"Go Live","city":"成都","price_cents":100}
-
-PUT demo-shows-v1/_doc/2?refresh=wait_for
-{"title":"Live Jazz","city":"上海","price_cents":20}
-
-GET demo-shows-v1/_search
+```json Kibana Dev Tools · 创建索引映射
+PUT demo-shows-v1
 {
-  "query": {"match": {"title":"live"}},
-  "sort": [{"price_cents":"asc"}],
-  "aggs": {"cities": {"terms": {"field":"city"}}}
+  "mappings": {
+    "properties": {
+      "title": {
+        "type": "text",
+        "fields": {
+          "raw": {
+            "type": "keyword"
+          }
+        }
+      },
+      "city": {
+        "type": "keyword"
+      },
+      "price_cents": {
+        "type": "long"
+      },
+      "starts_at": {
+        "type": "date"
+      }
+    }
+  }
 }
 ```
 
-使用默认分析器时两条标题都能命中，编号 2 排在前面，每个城市各一条。把 match 换成对 title.raw 的 term 查询，先查 live，再查 Go Live。若返回条数不同，使用 _analyze 比较索引词项和完整标题。
+上面的 `title.raw` 是 `title` 的 `keyword` 子字段，写入时无需重复传值。之所以把“搜标题”和“按城市聚合”分成两种底层结构，是因为两者的读取方向刚好相反：
+
+| 字段类型 | 是否分词 | 底层主力结构 | 适用场景 | 常见误区 |
+| --- | --- | --- | --- | --- |
+| `text` | 是 | 倒排索引（Term -> DocID） | 全文检索、相关性匹配 | 默认禁止直接排序和 `terms` 聚合 |
+| `keyword` | 否 | 倒排索引（精确词项）+ `doc_values`（DocID -> 值） | 城市筛选、状态过滤、去重聚合、精确排序 | 无法做部分词匹配（用 `"live"` 查 `"Go Live"` 会落空） |
+| `long` / `date` | 否 | BKD Tree 数值索引 + `doc_values` | 价格/时间范围筛选、排序、直方图统计 | 把价格存成字符串会导致 `"100"` 排在 `"20"` 前面 |
+
+价格以最小货币单位（分）存为 `long` 整数，既避免浮点数精度误差，也能保证数值排序和区间过滤正确。
+
+## 实验：用两条文档复核映射
+
+确认上面的 `PUT demo-shows-v1` 已成功执行后，逐段运行下面的写入与查询请求。`refresh=wait_for` 会让写入请求等到新数据刷新为可搜索状态再返回，便于在实验里立即看到结果。
+
+```text Kibana Dev Tools · 写入与检索实验
+PUT demo-shows-v1/_doc/1?refresh=wait_for
+{
+  "title": "Go Live",
+  "city": "成都",
+  "price_cents": 100,
+  "starts_at": "2026-06-01T19:30:00Z"
+}
+
+PUT demo-shows-v1/_doc/2?refresh=wait_for
+{
+  "title": "Live Jazz",
+  "city": "上海",
+  "price_cents": 20,
+  "starts_at": "2026-06-02T20:00:00Z"
+}
+
+GET demo-shows-v1/_search
+{
+  "query": {
+    "match": {
+      "title": "live"
+    }
+  },
+  "sort": [
+    {
+      "price_cents": "asc"
+    }
+  ],
+  "aggs": {
+    "cities": {
+      "terms": {
+        "field": "city"
+      }
+    }
+  }
+}
+```
+
+使用默认 `standard` 分析器时，两条文档的 `title` 都被切分并转小写为 `"live"`，因此都能命中；按 `price_cents` 升序排列时，编号 `2`（20 分）排在编号 `1`（100 分）前面；`cities` 聚合结果中 `"上海"` 与 `"成都"` 各占 1 条。
+
+接着把 `match` 换成对 `title.raw` 的 `term` 精确查询：先查 `"live"`（返回 0 条），再查 `"Go Live"`（命中文档 1）。若对差异仍有疑问，用 `_analyze` 对比 `"title"` 和 `"title.raw"` 的词项输出。
 
 ## 独立练习
 
-在测试索引创建时提交示例映射。分别为标题全文、标题去重、城市统计选择字段。价格用字符串排序有什么风险？
+在测试索引创建时提交示例映射。分别为“标题全文搜索”、“标题完整去重计数”、“城市分布统计”选择对应字段；如果把 `price_cents` 误定义为 `keyword` 字符串，按价格排序会出现什么错误？
 
 ## 参考解答
 
-分别使用 title、title.raw、city。字符串按字典序可能把 100 排在 20 前面。确定字段语义后再导入数据，字段类型改变通常需要建立新索引并重建。
+分别使用 `title`、`title.raw`、`city`。如果把价格存成 `keyword` 字符串，排序会按字典序逐字符比较，`"100"` 的首字符 `'1'` 小于 `"20"` 的首字符 `'2'`，导致 100 分排在 20 分前面。上线前务必确定字段语义，已有索引一旦写入数据，修改字段类型通常需要新建索引并重建。
 
 ## 验收清单
 
@@ -55,4 +114,5 @@ GET demo-shows-v1/_search
 
 ## 官方参考
 
-- [www.elastic.co](https://www.elastic.co/guide/en/elasticsearch/reference/current/mapping.html)
+- [Elasticsearch · 字段映射（Mapping）](https://www.elastic.co/guide/en/elasticsearch/reference/current/mapping.html)
+- [Elasticsearch · text 与 keyword 字段类型](https://www.elastic.co/guide/en/elasticsearch/reference/current/text.html)

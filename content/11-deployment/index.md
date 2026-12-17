@@ -1,6 +1,6 @@
 ---
 title: 容器与服务部署
-summary: Docker、Linux、Nginx 与 HTTPS
+summary: Linux、Docker、Nginx 与 HTTPS
 icon: box
 tone: green
 quiz:

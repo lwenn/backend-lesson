@@ -11,19 +11,20 @@ summary: 给场次查询加缓存，给下单路径加限流与幂等约束，�
 1. **场次详情缓存**：为 `GET /api/v1/events/:id` 接入 Cache-Aside 缓存 + 随机 TTL 防雪崩 + 空值缓存防穿透 + `singleflight` 防击穿。
 2. **分层限流**：基于 Redis 实现 IP/用户级令牌桶限流中间件，超限返回 `429 Too Many Requests`。
 3. **幂等下单中间件**：校验请求头 `Idempotency-Key`，并发重复提交只执行一次业务。
-4. **可选预扣实验** 单独验证 Lua 预筛选。预扣后还要提交数据库，超时或失败要走去重补偿与对账。主线允许直接使用数据库条件扣减。
+4. **可选预扣实验**：单独验证 Lua 预筛选。预扣后还要提交数据库，超时或失败要走去重补偿与对账。主线允许直接使用数据库条件扣减。
 
 先单独验证缓存命中和限流，再执行购票。将每次请求分到已命中、回源、限流拒绝、重复请求和真实新订单几类。若只看接口吞吐，缓存返回的请求和真实写入混在一起，无法证明数据库的扣减逻辑经受了并发测试。
 
 ## 核心代码：Redis Lua 原子预扣库存
 
-以下脚本只演示 Redis 内的一人一票规则。先为 event:stock:{1} 设置库存，测试时对同一场次使用相同哈希标签以便在 Redis Cluster 上落到同一槽。脚本不能替代数据库事务。
+以下脚本只演示 Redis 内的一人一票规则。先为 `event:stock:{1}` 设置库存，测试时对同一场次使用相同哈希标签 `{eventID}` 以便在 Redis Cluster 上落到同一槽。切记脚本不能替代数据库事务：
 
 ```go internal/cache/seckill_lua.go
 package cache
 
 import (
 	"context"
+
 	"github.com/redis/go-redis/v9"
 )
 
@@ -55,13 +56,13 @@ func PreDeductTicket(ctx context.Context, rdb *redis.Client, eventID, userID str
 }
 ```
 
-在全新测试场次上放 1 张票。甲首次请求返回 1，甲再次请求返回 -1，乙请求返回 0。脚本先查购买集合，所以甲重放时即使没有余票也能识别为重复。若数据库提交失败，先依据幂等键确认最终结果，只有确认未成交时才允许按预扣编号补回一次，不能在每次超时时直接加库存。
+在全新测试场次上放 1 张票。甲首次请求返回 `1`，甲再次请求返回 `-1`，乙请求返回 `0`。脚本先查购买集合，所以甲重放时即使没有余票也能识别为重复。若后续数据库提交失败，必须先依据 `Idempotency-Key` 确认数据库最终提交结果，只有确认未成交时才允许按预扣编号补回一次库存和移除已购标记，绝不能在每次超时时无脑加回库存。
 
 ## 实验：区分重复查询和随机穿透
 
 1. 固定 100 个无效 ID，各查 10 次。记录开启空值缓存前后的数据库查询次数、P99 与命中率。
-2. 换成 1,000 个完全不同的无效 ID。空值缓存通常帮助有限，比较入口校验、限流和布隆过滤器。
-3. 暂停 Redis，确认回源有并发上限，重复下单仍受数据库约束。
+2. 换成 1,000 个完全不同的无效 ID。观察空值缓存效果为何有限，并比较参数格式校验、限流和布隆过滤器。
+3. 暂停 Redis，确认应用降级回源受并发信号量上限保护，重复下单与库存扣减仍严格受 PostgreSQL 事务约束。
 
 ## 验收清单
 
@@ -72,5 +73,7 @@ func PreDeductTicket(ctx context.Context, rdb *redis.Client, eventID, userID str
 
 ## 官方参考
 
-- [Redis · 内存淘汰](https://redis.io/docs/latest/develop/reference/eviction/)
-- [Redis · 持久化](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
+- [Redis · EVAL 与 Lua 原子脚本](https://redis.io/docs/latest/commands/eval/)
+- [Go pkg · singleflight 并发合并](https://pkg.go.dev/golang.org/x/sync/singleflight)
+- [Go pkg · time/rate 令牌桶限流器](https://pkg.go.dev/golang.org/x/time/rate)
+- [Redis · 客户端缓存与失效模式](https://redis.io/docs/latest/develop/use/client-side-caching/)

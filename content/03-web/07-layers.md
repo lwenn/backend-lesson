@@ -1,63 +1,80 @@
 ---
 id: '1.3'
 title: 服务分层与无状态设计
-summary: 掌握 Handler → Service → Repository 经典三层架构、面向接口的依赖注入，以及无状态服务横向扩展的核心铁律。
+summary: 用 GoTicket 订单接口落地 Handler → Service → Repository 三层架构与依赖倒置，理解无状态服务为什么能水平扩容。
 ---
 
 ## 标准三层架构与依赖倒置
 
-为了防止业务逻辑与 HTTP 框架、数据库驱动强耦合，本例按三种职责拆分：**Handler 层**（解析 HTTP/gRPC 请求、参数校验、调用 Service、封装响应）、**Service 层**（纯业务逻辑、事务编排、权限校验，不感知 HTTP）、**Repository 层**（封装 SQL/Redis 数据读写）。Go 推崇在消费方（Service）定义最小接口，通过构造函数完成**依赖注入（DI）**，使核心业务逻辑无需启动真实数据库即可进行单元测试。
+如果把路由解析、库存判断和 SQL 语句全堆在一个 Handler 函数里，很快就会既没法做单元测试，也无法被定时任务或消息队列复用。Go 服务端工程通常按职责拆成三层：
 
-一笔创建订单请求进入 Handler 时，先从已验证的会话读取用户，从 JSON 读取场次，再构造普通参数。Service 决定能否预订，以及扣减和写单是否需要一起提交。Repository 执行参数化查询，报告库存冲突或数据库错误。最后由 Handler 把业务结果翻译成 HTTP 响应。
+```text GoTicket 三层架构与依赖倒置方向
+[Handler 层: internal/handler]     (解析 HTTP/JSON、提取 user_id、映射 HTTP 201/409)
+          │ 调用
+          ▼
+[Service 层: internal/service]     (纯业务规则、事务编排；自己定义 OrderRepository 接口！)
+          ▲ 实现接口 (依赖倒置)
+          │
+[Repository 层: internal/repository] (只负责 PostgreSQL / Redis 读写，不掺杂业务决策)
+```
+
+核心原则是**依赖倒置**：`OrderRepository` 接口写在 **调用方（Service 层）** 而不是底层数据库包里，并且 **Service 层严禁引入 `*gin.Context`**。这样一来，单元测试不需要启动 PostgreSQL，只需传一个假仓储实现就能完整测试订单业务规则；同一个 `OrderService` 也能直接被后面的后台 Worker 复用。
 
 ## 无状态服务怎样扩容
 
-多副本部署时，把跨请求必须保留的会话、订单与文件放到可共享的存储。进程可以保留可重建的本地缓存。验证方法是让一次登录与下一次查单落到两个不同实例。
+横向多开几个 API 实例（A 和 B）时，如果实例 A 把登录会话或新建订单只存在自己进程内的 `map` 里，买家下次请求被负载均衡转到实例 B 就会查不到！**无状态服务**要求：所有跨请求必须保留的事实（订单、库存、会话）全部下沉到 PostgreSQL / Redis 等共享存储，进程本身只保留可丢弃、可重建的本地缓存。
 
-```go internal/user/service.go
-package user
+下面用 GoTicket 订单服务演示消费方定义接口与服务逻辑的最小写法：
+
+```go internal/service/order.go
+package service
 
 import (
 	"context"
 	"errors"
 )
 
-var ErrUserNotFound = errors.New("user not found")
+var (
+	ErrInvalidOrder = errors.New("invalid order argument")
+	ErrSoldOut      = errors.New("event sold out")
+)
 
-type User struct {
-	ID    int64
-	Email string
+type Order struct {
+	ID      int64
+	UserID  int64
+	EventID int64
+	Status  string
 }
 
-// Repository 接口定义在 Service 层，实现依赖倒置（便于 Mock 单测）
-type Repository interface {
-	FindByID(ctx context.Context, id int64) (*User, error)
+// OrderRepository 定义在 Service 层（依赖倒置），方便单测用内存实现替换真实数据库
+type OrderRepository interface {
+	CreatePending(ctx context.Context, userID, eventID int64, idemKey string) (*Order, error)
 }
 
-type Service struct {
-	repo Repository
+type OrderService struct {
+	repo OrderRepository
 }
 
-// NewService 通过构造函数显式注入依赖，杜绝全局单例变量
-func NewService(repo Repository) *Service {
-	return &Service{repo: repo}
+func NewOrderService(repo OrderRepository) *OrderService {
+	return &OrderService{repo: repo}
 }
 
-func (s *Service) GetProfile(ctx context.Context, id int64) (*User, error) {
-	if id <= 0 {
-		return nil, errors.New("invalid user id")
+func (s *OrderService) PlaceOrder(ctx context.Context, userID, eventID int64, idemKey string) (*Order, error) {
+	if userID <= 0 || eventID <= 0 || idemKey == "" {
+		return nil, ErrInvalidOrder
 	}
-	return s.repo.FindByID(ctx, id)
+	return s.repo.CreatePending(ctx, userID, eventID, idemKey)
 }
 ```
 
-把下单请求交给实例 A，把查询交给实例 B。若 A 只把订单保存到本地 map，B 就会报告订单不存在。将必须共享的状态落到数据库后，A 和 B 可以各自维护连接池。示例中服务只依赖查找用户的能力，因此单元测试可以注入一个返回指定用户或错误的实现。
+把下单请求打到实例 A，随后把查单请求打到实例 B。只要 `OrderRepository` 把数据写进共享的 PostgreSQL，A 和 B 就能各自维护自己的连接池并读到同一笔订单。
 
 ## 容易忽略的细节
 
-- 不要在 Service 层直接引入 `*gin.Context`，否则该业务逻辑无法被定时任务、消息队列消费者或 gRPC 接口复用。
-- 避免使用包级全局变量（如全局 `var DB *sql.DB`），全局状态会导致并发测试互相污染且难以优雅关闭。
+- 避免使用包级全局变量（如 `var GlobalDB *pgxpool.Pool`）：全局状态会导致并发测试互相污染，也很难在优雅关闭时控制释放顺序。
+- 下一节会专门把 `Repository → Service → Handler` 的组装过程收拢到 `main.go` 组合根里。
 
 ## 官方参考
 
-- [Go · net/http](https://pkg.go.dev/net/http)
+- [Go · Effective Go 接口与解耦](https://go.dev/doc/effective_go#interfaces)
+- [Twelve-Factor App · 无状态进程原则](https://12factor.net/processes)

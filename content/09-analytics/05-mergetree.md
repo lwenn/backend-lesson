@@ -15,23 +15,36 @@ extra: true
 | 热点读 | 低延迟与过期一致性 | Redis 缓存场次详情 |
 | OLAP 多维统计 | 扫描字节数与聚合成本 | ClickHouse 统计出票事件 |
 
-假设一条明细还有收货信息、备注等数十列，报表只关心场次、时间和成交金额。按列组织后，查询可以跳过大部分无关列。同一列的数据类型一致，相邻数值或重复值也常能获得较好的压缩效果。反过来，若要按订单号频繁修改单条记录并立刻检查库存，仍应交给交易库。
+假设一张明细表还有收货信息、备注、风控字段等数十列，但运营报表只关心场次、时间和成交金额。行存与列存的磁盘布局差异决定了两者在统计查询上的悬殊代价：
+
+```text 行存 vs MergeTree 列存目录布局
+行存（如 PostgreSQL Heap Page）         ClickHouse MergeTree（单个 Data Part 目录）
+┌──────────────────────────────┐        ├── primary.idx      # 稀疏主索引（每 8192 行记 1 个边界键）
+│ row1: id, user, ts, amt, ... │        ├── event_id.bin     # 仅存 event_id 列（同类型高压缩）
+│ row2: id, user, ts, amt, ... │        ├── event_id.mrk2    # 标记文件：第 k 个粒度 -> .bin 偏移量
+│ row3: id, user, ts, amt, ... │        ├── amount_cents.bin # 仅存金额列
+└──────────────────────────────┘        └── amount_cents.mrk2
+  聚合 sum(amt) 也要读整行所有列          聚合 sum(amt) 只读 event_id 与 amount_cents 两列
+```
+
+同一个数据部件（Data Part）中，每一列独立保存成 `.bin` 压缩数据文件，并配有一份 `.mrk2`（或 `.mrk`）标记文件把稀疏主索引 `primary.idx` 定位到的粒度编号映射成 `.bin` 文件里的块偏移量。同一列类型完全相同，相邻重复值或单调时间往往能压到极小体积。
 
 ## 打开列数据库终端
 
-示例只在本机容器内执行查询，无需开放公网端口。等待服务初始化后进入客户端，后续 SQL 在该客户端内运行。练习后用 `docker stop gt-clickhouse` 暂停，再用 docker start 恢复。
+下面命令固定使用 `clickhouse/clickhouse-server:24.8` 镜像，仅在容器内部运行客户端，不向公网暴露端口。练习后用 `docker stop gt-clickhouse` 暂停，再用 `docker start gt-clickhouse` 恢复。
 
-```sh 本地 ClickHouse
-docker run -d --name gt-clickhouse clickhouse/clickhouse-server
+```sh 本地 ClickHouse 24.8
+docker run -d --name gt-clickhouse --ulimit nofile=262144:262144 \
+  clickhouse/clickhouse-server:24.8
 docker logs --tail 10 gt-clickhouse
 docker exec -it gt-clickhouse clickhouse-client
 ```
 
-进入终端后先执行 `SELECT version(), timezone();`，记录数据库版本和当前时区。表中时间显式声明为 UTC，和运营按本地日期查看的报表可能存在跨日差异。后续练习使用同一个数据库，若重连后找不到表，先用 `SELECT currentDatabase();` 确认位置。
+进入终端后先执行 `SELECT version(), timezone();`，核对版本号为 `24.8.x` 并记录默认时区。表中时间显式声明为 `UTC`，和运营按本地日期查看的报表可能存在跨日差异。后续练习使用同一个数据库，重连后可用 `SELECT currentDatabase();` 确认当前库位置。
 
 ## 用查询方式推导排序键
 
-下面以先筛选场次再筛选时间为主。PARTITION BY 月份便于分区管理，ORDER BY 决定每个数据部件内部的排序，稀疏主索引帮助跳过无关粒度的数据。主键不保证行唯一。
+下面建表按先筛选场次再筛选时间为主。`PARTITION BY` 按月切分物理目录便于整月清理，`ORDER BY` 决定每个数据部件内部的行顺序与稀疏主索引前缀。**注意：MergeTree 的排序键与主键都不保证行唯一**。
 
 ```sql ClickHouse · ticket_facts.sql
 CREATE TABLE ticket_facts (
@@ -46,17 +59,20 @@ PARTITION BY toYYYYMM(ts)
 ORDER BY (event_id, ts, order_id);
 ```
 
-查询某场 10 点到 11 点的销量时，先利用月份排除其他分区，再在各个数据部件内找到该场次对应的连续区间。排序键最后的 order_id 只在场次和时间相同时继续排序。用同一订单编号插入两行不会触发唯一冲突。
+查询某场 10 点到 11 点的销量时，先利用月份排除其他分区，再在各个数据部件内通过 `primary.idx` 找到该场次对应的连续区间。排序键最后的 `order_id` 只在场次和时间相同时继续排列。用同一 `msg_id` 或 `order_id` 写入两行，数据库都会照单全收，不会像 PostgreSQL 那样报唯一冲突。
 
-## 写入与后台合并
+## 后台合并、ReplacingMergeTree 与 FINAL
 
-大量小批次写入会产生许多数据部件，后台合并可能跟不上。分批写入并观察 system.parts 中活跃部件数。若改用 ReplacingMergeTree，必须设计稳定的排序键和版本，后台合并没有即时去重保证。
+每次批量写入都会生成独立的数据部件（Data Part），后台线程随后在同一个分区内把小部件归并成大部件，减少文件数量和读取开销。可以执行 `SELECT partition, count(), sum(rows) FROM system.parts WHERE table = 'ticket_facts' AND active GROUP BY partition;` 观察活跃部件数。
 
-一个新批次会生成一个或多个按键排序的数据部件。后台再把较小部件合成较大的部件。合并能减少文件与读取开销，普通 MergeTree 却不会借此识别两条相同记录是否代表重复出票。
+有人看到 `ReplacingMergeTree(ver)` 后会误以为它像关系型数据库的主键一样能实时防止重复，其实并非如此：
+
+- `ReplacingMergeTree` 只在**后台异步合并同一个分区的多个部件时**，才会对相同排序键保留最后一行（或版本列 `ver` 最大的一行）；合并尚未发生前，不同部件里相同的键仍会同时存在。
+- 若必须在查询期立刻得到合并后的去重结果，可以在查询末尾加上 `FINAL` 关键字（如 `SELECT ... FROM orders_dedup FINAL`）。但 `FINAL` 会在查询执行时把尚未合并的部件在内存中按排序键归并去重，带来显著的 CPU 与内存开销；对低频对账报表可配合分区分片使用，高频高并发报表则更常用 `argMax(..., version) GROUP BY 业务主键` 显式聚合。
 
 ## 官方参考
 
-- [ClickHouse · MergeTree](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/mergetree)
-- [ClickHouse · 去重](https://clickhouse.com/docs/concepts/features/operations/insert/deduplication)
-- [EXPLAIN](https://clickhouse.com/docs/reference/statements/explain)
-- [ClickHouse · Docker 部署](https://clickhouse.com/docs/get-started/setup/self-managed/docker)
+- [ClickHouse · MergeTree 表引擎](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/mergetree)
+- [ClickHouse · ReplacingMergeTree 与 FINAL](https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree)
+- [ClickHouse · EXPLAIN 执行计划](https://clickhouse.com/docs/reference/statements/explain)
+- [ClickHouse · Docker 本地部署](https://clickhouse.com/docs/get-started/setup/self-managed/docker)

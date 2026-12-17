@@ -4,9 +4,25 @@ title: Argo CD 与 GitOps 同步
 summary: 把配置仓库当作期望状态。CI 负责测试和构建，Argo CD 负责比较、同步和报告健康状态。
 ---
 
-## 声明一个可审查的 Application
+## GitOps 闭环与声明 Application
 
-先在测试集群安装 Argo CD，创建或选择仅允许测试仓库与目标命名空间的 AppProject。用实际 Git URL 替换占位符，确保 Chart 已提交到 main、控制器有读取权限，目标命名空间 goticket-lab 已创建。
+在 GitOps 模式下，Git 配置仓库是集群期望状态的唯一事实来源。CI 流水线跑通测试并构建新镜像后，更新配置仓库里的 `image.tag`；集群内的 **Argo CD** 控制器持续拉取 Git 仓库，渲染 Helm Chart 并与集群现网状态比对，完成拉取式同步：
+
+```text Argo CD GitOps 闭环
++-----------+   1. 推送新镜像 & 更新 Git Tag   +------------------+
+|  开发者   | ------------------------------> | Git 配置仓库      |
+|  / CI     |                                 | (values-lab.yaml)|
++-----------+                                 +------------------+
+                                                       |
+                                                       | 2. Poll / Webhook 拉取
+                                                       v
++-------------------+   4. Apply 消除漂移     +------------------+
+| 目标 K8s 集群     | <---------------------- | Argo CD 控制器   |
+| (goticket-lab ns) | ----------------------> | (Compare & Sync) |
++-------------------+   3. 观测实际资源与健康  +------------------+
+```
+
+先在测试集群安装 Argo CD，并预先创建目标命名空间 `goticket-lab`。本地快速实验时 `spec.project` 可先使用自带的 `default` 项目（生产环境再单独创建只允许指定源仓库和目标命名空间的自定义 `AppProject` 进行权限隔离），并将 `repoURL` 替换为你的真实 Git 仓库地址：
 
 ```yaml deploy/argocd/application.yaml
 apiVersion: argoproj.io/v1alpha1
@@ -15,7 +31,7 @@ metadata:
   name: goticket-lab
   namespace: argocd
 spec:
-  project: goticket-lab
+  project: default # 实验先用 default；生产环境建议新建受限的自定义 AppProject
   source:
     repoURL: https://example.com/your-team/goticket.git
     targetRevision: main
@@ -28,45 +44,46 @@ spec:
     namespace: goticket-lab
 ```
 
-Argo CD 持续比较 Git 声明和目标集群里的资源。Application 记录从哪里获取模板、按什么配置渲染、向哪个集群和命名空间交付。它自身通常位于 argocd 命名空间，destination.namespace 才是应用部署的位置。若仓库访问失败，先检查源配置，若权限拒绝则检查项目范围。
+`Application` 对象自身通常存放在 `argocd` 命名空间，而 `destination.namespace` 才是应用 Pod 真正落地的目标命名空间。如果发现仓库拉取失败，优先核对 `source` 路径与凭证；如果权限被拒绝，则检查所属 `AppProject` 的仓库与命名空间白名单。
 
-## 先手动同步
+## 先手动同步观察 Diff
 
-在测试环境应用清单后，检查 Diff。Argo CD 用 Helm 渲染资源，由控制器负责同步。Synced 表示配置符合期望，Healthy 表示健康检查通过。配置一致时容器仍可能启动失败。
+在测试集群应用上述清单后，先使用手动模式检查 `diff`，确认无误再触发 `sync`。Argo CD 会给出两个正交维度的状态：**`Synced`** 表示集群资源声明与 Git 期望一致，**`Healthy`** 表示工作负载健康检查已就绪。
 
-```sh Argo CD · 手动同步
+```sh Argo CD · 手动检查差异与同步
+kubectl create namespace goticket-lab --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f deploy/argocd/application.yaml
-# 以下命令要求 argocd CLI 已连接到你的测试实例
+
+# 以下命令要求 argocd CLI 已登录目标 Argo CD 实例
 argocd app get goticket-lab
 argocd app diff goticket-lab
 argocd app sync goticket-lab
 argocd app wait goticket-lab --sync --health --timeout 180
 ```
 
-先用 diff 检查本次预计创建和修改的对象，再 sync 提交变更。wait 同时检查同步与健康，仍需用真实业务路径做最后验证。若变更中出现未计划移除的 Service，应先追查模板条件与 release 名，再决定是否继续。
+每次 `sync` 前先看 `diff`，防止由于 release 名或路径变动意外触发删掉线上 Service 等破坏性变更。`argocd app wait` 会同时等待同步完成与工作负载健康，但依然不能替代真实下单接口的业务验收。
 
-## 再评估自动同步
+## 再评估自动同步（注意 v2 与 v3 语法差异）
 
-需要实验自动同步时，合并下面字段到 Application 的 spec。selfHeal 控制集群内手动漂移的纠正，prune 控制 Git 中删除资源后的清理。先保持两项关闭，理解差异后再在专用环境开启。
+在理解手动同步后，可以合并 `syncPolicy.automated` 开启自动同步。**需要注意 Argo CD 版本兼容写法**：在广泛使用的 **Argo CD v2.x** 中，`automated` 对象**不存在 `enabled` 字段**（写 `enabled: true` 会直接报错校验失败），只要声明了 `automated` 块即代表开启自动同步；直到 **Argo CD v3.0+** 才新增了可选的 `enabled` 开关。下面采用 v2.x 与 v3.x 均兼容的标准写法：
 
-```yaml Application · 可选片段
+```yaml Application · 自动同步兼容片段
 spec:
   syncPolicy:
     automated:
-      enabled: true
-      selfHeal: false
-      prune: false
+      prune: false    # Git 删除资源时，是否自动清理集群中的对应资源
+      selfHeal: false # 集群内被人工手工改动时，是否自动还原成 Git 状态
 ```
 
-selfHeal 影响集群内手工改动是否被自动纠正，prune 影响已经从期望清单中删除的资源是否会被自动清理。两者效果不同。可以在独立练习命名空间先修改一个无关标签，观察同步状态，再测试配置仓库提交后是否自动部署。
+`prune` 控制“Git 删文件时集群是否跟着删”，`selfHeal` 控制“有人绕过 Git 用 `kubectl edit` 改集群时是否自动覆写回来”。建议在专用实验命名空间先保持两者为 `false`，手工修改一个无关标签观察 `OutOfSync` 状态变化，再逐步开启验证自动收敛。
 
 ## 容易忽略的细节
 
-- 同一组资源使用一个发布控制者。GitOps 回退时把 Git 中镜像版本恢复到已验证值，再同步。单独回退集群可能被后续同步覆盖。
-- 把集群中正在运行的镜像摘要和控制器最近成功同步的 Git 提交一起记录。若手动恢复旧版本后又自动切回，就能根据同步时间线确定是哪次期望状态覆盖了现场修改。
+- 同一组资源只保留一个发布控制者（Argo CD 或人工 `helm upgrade` 二选一）。启用 GitOps 后如需回退版本，务必**在 Git 仓库回滚 `image.tag` 提交**并触发同步，直接在集群执行 `kubectl rollout undo` 会被 `selfHeal` 再次覆盖。
+- 每次发布建议同时记录“Git 期望 Commit”和“集群 Pod 实际运行的 `imageID`”，以便发生异常回切时快速核对时间线。
 
 ## 官方参考
 
-- [Argo CD · Application](https://argo-cd.readthedocs.io/en/stable/user-guide/application-specification/)
-- [自动同步](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/)
-- [Helm 集成](https://argo-cd.readthedocs.io/en/stable/user-guide/helm/)
+- [Argo CD · Application 声明规范](https://argo-cd.readthedocs.io/en/stable/user-guide/application-specification/)
+- [Argo CD · 自动同步策略（Auto Sync）](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/)
+- [Argo CD · Helm 集成配置](https://argo-cd.readthedocs.io/en/stable/user-guide/helm/)

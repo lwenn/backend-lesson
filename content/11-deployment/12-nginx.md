@@ -4,35 +4,32 @@ title: Nginx 核心架构与负载均衡
 summary: 编写生产级 Nginx 反向代理、七层负载均衡、连接池复用与 IP 限流配置。
 ---
 
-##  Nginx 反向代理与限流配置
+## Nginx 反向代理与限流配置
 
-Nginx 采用 Master-Worker 多进程 + epoll 事件驱动模型，作为公网流量入口负责 **TLS 卸载、七层负载均衡、静态资源缓存与网关层 IP 限流**。注意配置 `upstream keepalive` 复用 Nginx 到后端 Go 服务的长连接。
+Nginx 采用 Master-Worker 多进程 + `epoll` 事件驱动模型，作为应用流量的统一入口负责**七层负载均衡、连接复用、静态资源缓存与网关层 IP 限流**（TLS 证书与 HTTPS 卸载将在后两节接入）。注意配合 `upstream keepalive` 复用 Nginx 到后端 Go 服务的长连接，避免高并发下频繁握手耗尽本地临时端口。
 
 ```nginx /etc/nginx/conf.d/api.conf
-# 定义网关层 IP 限流区：单 IP 每秒 20 次请求，内存区 10MB
+# 定义网关层 IP 限流区：单 IP 每秒 20 次请求，状态表内存 10MB
 limit_req_zone $binary_remote_addr zone=api_limit:10m rate=20r/s;
 
-upstream go_backend {
+upstream goticket_api {
     least_conn; # 最少连接数负载均衡算法
     server 10.0.1.11:8080 max_fails=3 fail_timeout=15s;
     server 10.0.1.12:8080 max_fails=3 fail_timeout=15s;
-    keepalive 64; # 保持到后端的长连接池
+    keepalive 64; # 每个 Worker 进程缓存的空闲上游长连接数
 }
 
 server {
-    listen 443 ssl http2;
+    listen 80;
     server_name api.example.com;
-
-    ssl_certificate     /etc/letsencrypt/live/api.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
 
     location /api/ {
         limit_req zone=api_limit burst=40 nodelay;
+        limit_req_status 429; # 超限时返回 429 Too Many Requests（默认是 503）
 
-        proxy_pass http://go_backend;
+        proxy_pass http://goticket_api; # 注意末尾无斜杠，完整保留 /api/... 路径
         proxy_http_version 1.1;
-        proxy_set_header Connection ""; # 配合 upstream keepalive 必配
+        proxy_set_header Connection ""; # 清空客户端 Connection，配合 upstream keepalive 必配
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -43,16 +40,21 @@ server {
 }
 ```
 
-主进程读取配置并管理工作进程。工作进程接受连接、匹配 location、选择上游并转发请求。客户端到代理、代理到上游是两段不同连接。least_conn 在可选上游中考虑活动连接数，keepalive 64 表示每个工作进程可缓存的空闲上游连接数，不能当成全局并发上限。
+主进程读取并校验配置（`nginx -t`）后管理多个工作进程。工作进程接收连接、匹配 `location`、按 `least_conn` 选择活动连接最少的上游实例并转发请求。**客户端到 Nginx、Nginx 到上游 Go API 是两段完全独立的 TCP 连接**；`keepalive 64` 表示**每个 Worker 进程**最多缓存 64 条空闲上游连接，而不是全局并发上限。
 
-限流区按来源地址维护请求速率。burst 允许短时间超出平稳速率，nodelay 让许可范围内的突发请求立即通过。超额请求默认可能得到 503，若约定为 429，需在对应作用域设置 `limit_req_status 429;`。代理前还有可信负载均衡器时，要先核对实际用于限流的地址。
+限流区按客户端地址维护令牌桶速率：`burst=40` 允许短时突发排队，`nodelay` 让额度内的突发请求立即通过而不人为延迟；超额请求默认返回 `503`，显式加上 `limit_req_status 429;` 后更符合 API 网关语义。若 Nginx 前方还有云厂商负载均衡器（SLB/ALB），直接取 `$binary_remote_addr` 会拿到负载均衡器的内网 IP，此时需先配置 `set_real_ip_from` 与 `real_ip_header X-Forwarded-For` 再限流。
 
-## 容易忽略的细节
+## 容易忽略的细节：`proxy_pass` 末尾斜杠陷阱
 
-- 显式配置 HTTP 版本与 Connection，确保适用于所用的 Nginx 版本。WebSocket 升级与普通 HTTP 请求需要不同的头部处理。
-- Connection 描述的是一段连接上的选项。代理接收请求后，会另建或复用一条上游连接。客户端发来的升级意图需要代理显式传给上游。验证 WebSocket 路径时查看是否返回 101，再检查后续消息能否双向传递。
+| 配置写法 | 客户端请求路径 | 转发给 Go API 的实际 URI | 常见后果 |
+| --- | --- | --- | --- |
+| `proxy_pass http://goticket_api;`（无 URI/无斜杠） | `/api/orders/42` | `/api/orders/42`（原样透传） | 与后端 `/api/...` 路由一致，推荐 |
+| `proxy_pass http://goticket_api/;`（带末尾 `/`） | `/api/orders/42` | `/orders/42`（剥离了匹配的 `/api/`） | 若 Go 路由注册的是 `/api/orders/:id`，会直接报 `404` |
+
+此外，在本地或测试主机修改配置后，先执行 `sudo nginx -t` 检查语法，再执行 `sudo nginx -s reload` 平滑重载配置（Master 进程平滑拉起新 Worker，旧 Worker 处理完手头请求后退出）。
 
 ## 官方参考
 
-- [TLS 1.3 · RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)
-- [ACME · 域名验证](https://letsencrypt.org/docs/challenge-types/)
+- [Nginx · proxy 反向代理模块](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
+- [Nginx · upstream 负载均衡与长连接](https://nginx.org/en/docs/http/ngx_http_upstream_module.html)
+- [Nginx · limit_req 请求限流模块](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html)

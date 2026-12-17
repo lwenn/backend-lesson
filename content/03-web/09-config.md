@@ -1,45 +1,93 @@
 ---
 id: config
 title: 配置加载与启动校验
-summary: 同一个镜像如何在测试库和生产库之间切换？
+summary: 同一个编译好的二进制镜像如何在本地、测试和生产环境间切换？在监听端口前一次性解析并校验全部配置。
 ---
 
-## 一次解析再注入
+## 一次解析再注入（Fail-Fast）
 
-明确默认值、配置文件、环境变量和命令行的覆盖顺序。把超时、地址、连接上限解析为类型明确的结构，在监听前做跨字段校验。密钥通过运行环境提供，日志仅输出脱敏后的来源和版本。
-
-本地文件写了 2s，部署环境希望覆盖为 500ms。若不同业务包各自读取并解析，可能一处按秒、一处按毫秒处理。可以约定后加载的来源覆盖前者，最终一次性解析并输出脱敏后的有效配置。明确配置错误时应在开始接流量前报错，避免悄悄回退到意外的默认值。
+不要在业务包里随处写 `os.Getenv("DB_TIMEOUT")`，否则一处按秒解析、另一处按毫秒解析，或者漏设了环境变量要等到线上第一个请求打进来才报错。工程上遵循 **12-Factor 配置原则**：
+1. **统一覆盖优先级**：命令行参数 > 环境变量 > 配置文件 > 代码默认值；
+2. **启动时一次性解析为强类型结构体 `Config`**，再通过构造函数注入给各层；
+3. **启动即失败（Fail-Fast）**：在启动监听之前校验所有必需字段和范围（如数据库 DSN 非空、超时时间必须 `> 0`），有错立刻打印脱敏原因并退出，绝不静默回退到意外的零值；
+4. **密钥不进日志，不进代码仓库**。
 
 ## 动手验证
 
-保存为 `main.go`，在独立目录执行 `go run main.go`（Go 1.23+）。
+保存为 `main.go`，在独立目录执行。下面的完整示例演示了读取 `GOTICKET_ADDR` 和 `GOTICKET_READ_TIMEOUT` 环境变量、解析时长以及跨字段校验：
 
 ```go main.go
 package main
 
 import (
+	"errors"
 	"fmt"
+	"log"
+	"os"
 	"time"
 )
 
-func main() {
-	for _, v := range []string{"500", "500ms", "0s", "-1s"} {
-		d, e := time.ParseDuration(v)
-		fmt.Println(v, d, e == nil && d > 0)
+type Config struct {
+	Addr        string
+	ReadTimeout time.Duration
+	DatabaseDSN string
+}
+
+func LoadConfig() (Config, error) {
+	cfg := Config{
+		Addr:        envOr("GOTICKET_ADDR", "127.0.0.1:8080"),
+		DatabaseDSN: os.Getenv("GOTICKET_DSN"),
 	}
+	rawTimeout := envOr("GOTICKET_READ_TIMEOUT", "5s")
+	d, err := time.ParseDuration(rawTimeout)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid GOTICKET_READ_TIMEOUT %q: %w", rawTimeout, err)
+	}
+	cfg.ReadTimeout = d
+	return cfg, cfg.Validate()
+}
+
+func (c Config) Validate() error {
+	if c.Addr == "" {
+		return errors.New("addr is required")
+	}
+	if c.ReadTimeout <= 0 {
+		return fmt.Errorf("read_timeout must be positive, got %v", c.ReadTimeout)
+	}
+	if c.DatabaseDSN == "" {
+		return errors.New("GOTICKET_DSN is required")
+	}
+	return nil
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func main() {
+	cfg, err := LoadConfig()
+	if err != nil {
+		log.Fatalf("startup config error: %v", err)
+	}
+	// 打印有效配置时注意绝不直接输出含密码的 DatabaseDSN
+	fmt.Printf("loaded addr=%s read_timeout=%s\n", cfg.Addr, cfg.ReadTimeout)
 }
 ```
 
-500 缺少单位，会出现解析错误。0s 和 -1s 都是合法的时间间隔，但不符合本例的正数限制。只有 500ms 同时通过两道检查。这个区别很重要，例如把无效输入吞掉并留下零值，可能使某些网络库完全关闭超时限制。
+分别用错误超时（如 `GOTICKET_READ_TIMEOUT=500 GOTICKET_DSN=postgres://... go run main.go`）和正确配置测试，观察 `"500"` 因缺少单位、`"0s"` 因不大于零而被启动校验直接拦截。
 
 ## 独立练习
 
-若超时误填 500，是否应该静默使用 30 秒默认值？配置热更新时如何避免一半字段是旧值？
+如果运维把超时环境变量误填成没有单位的 `500`，程序该静默采用默认值 `5s` 继续启动吗？如果需要支持运行期配置热更新，如何避免线程读到“一半旧值、一半新值”？
 
 ## 参考解答
 
-缺省和填错要分开处理。只有 500ms 通过检查。先完整构造并验证新快照，再一次替换读者看到的引用。现有连接池等有状态资源仍需单独迁移。
+不应该静默回退默认值。缺省（未设置）可使用默认值，但显式填错必须立刻报错拒绝启动，否则隐患会被掩盖（例如把超时错设成 0 可能导致网络库无限期挂起）。运行期热更新应先完整解析并校验整份新 `Config` 快照，再通过原子指针或读写锁一次性替换引用；而像数据库连接池这类有状态资源仍需按连接生命周期单独迁移。
 
 ## 官方参考
 
-- [pkg.go.dev](https://pkg.go.dev/time#ParseDuration)
+- [Go · time.ParseDuration 文档](https://pkg.go.dev/time#ParseDuration)
+- [Twelve-Factor App · 在环境中存储配置](https://12factor.net/config)

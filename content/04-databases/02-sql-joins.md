@@ -6,49 +6,76 @@ summary: 运营想看到所有场次，包括尚未售票的场次。
 
 ## 先读懂一条查询的输入和输出
 
-本节使用 PostgreSQL。可以回到[本地环境](#read/0.2)只启动数据库，然后在终端运行 `docker exec -it goticket-pg psql -U goticket -d goticket`。下面每个 WITH 都只定义本条语句使用的数据，不会改动项目表。
+在 PostgreSQL 中做聚合统计前，先搞清楚一条 SQL 的逻辑执行顺序：`FROM / JOIN` 先拼出候选行，`WHERE` 逐行过滤，`GROUP BY` 分组聚合，`HAVING` 筛选分组，最后由 `SELECT` 与 `ORDER BY` 产出结果。如果一开始直接从 `orders` 表查询，尚未开售的场次压根不在输入集里，怎么改 `HAVING` 也不会出现在报表上。
 
-一张 orders 表通常每行代表一笔订单。id 区分订单，event_id 指向所属场次的主键，同一个场次可以有多笔订单。统计前先说清楚目标结果的每一行代表什么。若要每个场次一行，就按场次分组。
+可以使用[本地环境](#read/0.2)中的 PostgreSQL 容器运行本节示例（`docker exec -it goticket-pg psql -U goticket -d goticket`）。下面语句使用 `WITH` 构造临时输入，不会修改项目表：
 
-```sql
-WITH orders(id,event_id,status) AS (
-  VALUES (7,1,'ISSUED'), (8,1,'PENDING'), (9,3,'CANCELLED')
+```sql 逻辑顺序推演 · CTE 示例
+WITH orders(id, event_id, status) AS (
+  VALUES (7, 1, 'ISSUED'), (8, 1, 'PENDING'), (9, 3, 'CANCELLED')
 )
 SELECT event_id, count(*) AS reserved
 FROM orders
-WHERE status IN ('PENDING','ISSUED')
+WHERE status IN ('PENDING', 'ISSUED')
 GROUP BY event_id
 HAVING count(*) >= 1
 ORDER BY event_id;
 ```
 
-按逻辑顺序推演。FROM 提供三行，WHERE 去掉取消的订单，GROUP BY 把剩余两行归到场次 1，HAVING 决定保留哪些分组，SELECT 输出场次 1 和计数 2。没有订单的场次从未进入输入，调整 HAVING 也不会让它出现。下面改用场次表作为起点。
+推演执行流程：`FROM` 提供 3 行，`WHERE` 剔除编号 9 的取消单，`GROUP BY` 将剩余 2 行归为 `event_id = 1` 这一组，`HAVING` 放行，最终只输出 `(1, 2)`。要保留零售票场次，必须以 `events` 表作为连接起点。
 
-## 先决定保留哪一边
+## 四种 JOIN 结果对照与 ON / WHERE 的陷阱
 
-LEFT JOIN 先匹配，右边没有符合条件的行时补 NULL。对右表做 WHERE 筛选会把这批补出来的行再次过滤。count(*) 统计结果行，count(o.id) 只统计非空订单。
+假设左表 `events` 有 `{1, 2}` 两场演出，右表 `orders` 有 `(id=7, event_id=1)` 与 `(id=9, event_id=3)` 两笔订单，四种连接产出的行集合截然不同：
 
-读连接条件时先固定左侧的一行。对场次 1，右侧有一条已出票订单，连接结果保留真实订单号。场次 2 没有匹配项，仍保留左侧的场次编号，右侧所有订单列都为空。这条补出的行会参与分组，因此计数用哪一列直接决定报表数字。
+| 连接类型 | 匹配规则 | 产出示例 `(e.id, o.id)` | 典型用途 |
+| --- | --- | --- | --- |
+| `INNER JOIN` | 仅保留两边都能匹配的行 | `(1, 7)` | 查询已产生有效订单的场次 |
+| `LEFT JOIN` | 保留左表全部行，右表无匹配补 `NULL` | `(1, 7)`, `(2, NULL)` | 统计所有场次，含零销量场次 |
+| `RIGHT JOIN` | 保留右表全部行，左表无匹配补 `NULL` | `(1, 7)`, `(NULL, 9)` | 较少使用，通常改写为调换表序的 `LEFT JOIN` |
+| `FULL JOIN` | 两侧不匹配的行均保留并补 `NULL` | `(1, 7)`, `(2, NULL)`, `(NULL, 9)` | 双方账目对账，排查孤立数据 |
+
+使用 `LEFT JOIN` 时最常见的错误，是把右表的过滤条件写进 `WHERE`：
+
+```text ON 条件与 WHERE 条件的过滤时机差异
+LEFT JOIN 先执行 ON 匹配:
+  events(2) ──[ON 匹配不到已出票]──▶ 补出 (e.id=2, o.id=NULL, o.status=NULL)
+                                          │
+  若条件写在 ON: 保留这行，count(o.id) = 0 ◀┘
+  若条件写在 WHERE o.status = 'ISSUED': NULL = 'ISSUED' 不为真，整行被过滤消失！
+```
+
+同时还要注意聚合函数差异：`count(*)` 统计的是分组里的总行数（右表补出来的 `NULL` 行也会算作 1），而 `count(o.id)` 只统计非 `NULL` 的订单号，这才是场次的真实售出数量。
 
 ## 动手验证
 
-```sql
-WITH events(id) AS (VALUES(1),(2)), orders(id,event_id,status) AS (VALUES(7,1,'ISSUED'))
-SELECT e.id,count(*),count(o.id) FROM events e
-LEFT JOIN orders o ON e.id=o.event_id AND o.status='ISSUED'
-GROUP BY e.id ORDER BY e.id;
+运行下面查询，分别观察 `count(*)` 与 `count(o.id)` 的输出：
+
+```sql 验证 LEFT JOIN 计数差异
+WITH events(id) AS (VALUES (1), (2)),
+     orders(id, event_id, status) AS (VALUES (7, 1, 'ISSUED'), (8, 2, 'PENDING'))
+SELECT e.id,
+       count(*)    AS joined_rows,
+       count(o.id) AS issued_count
+FROM events e
+LEFT JOIN orders o
+  ON e.id = o.event_id AND o.status = 'ISSUED'
+GROUP BY e.id
+ORDER BY e.id;
 ```
 
-再向第二个 VALUES 加一条场次 2 的 PENDING 订单。即使右表里有相同场次号，状态条件仍使它无法匹配。将状态条件移动到 WHERE 后，过滤会发生在连接结果上。比较两张报表能否区分“没有已出票订单”和“场次根本不存在”。
+输出会得到场次 `1` 为 `(1, 1, 1)`，场次 `2` 为 `(2, 1, 0)`：虽然场次 `2` 有一笔 `PENDING` 订单，但因不满足 `ON` 里的状态条件，右表列仍补为 `NULL`，`count(o.id)` 准确给出 `0`。接着把 `AND o.status = 'ISSUED'` 移到 `WHERE o.status = 'ISSUED'` 再跑一次，就会发现场次 `2` 整行消失。
 
 ## 独立练习
 
-写出场次 2 的两种计数。再把状态条件移入 WHERE，比对结果。
+1. 如果一场演出有 1 张订单，但该订单关联了 3 条通知日志（`notifications`），直接把三张表连在一起 `count(o.id)` 会出现什么问题？
+2. 怎样改写 SQL 才能既查出所有场次订单数，又附带每场通知总数？
 
 ## 参考解答
 
-场次 2 返回 1 和 0。条件移到 WHERE 后这行消失。如果每单对应多条通知记录，继续连接还会放大计数，应先把通知聚合到每单一行。
+1. `LEFT JOIN` 通知表会把订单行放大成 3 行，`count(o.id)` 会把同一张订单重复数 3 次（除非用 `count(DISTINCT o.id)`，但仍可能干扰金额 `SUM`）。
+2. 先在子查询或 CTE 中分别按外键聚合（先算出每场 `orders` 数、再单独算出每场 `notifications` 数），最后把聚合结果通过 `event_id` 连接起来，彻底避免行乘法放大。
 
 ## 官方参考
 
-- [www.postgresql.org](https://www.postgresql.org/docs/current/queries-table-expressions.html)
+- [PostgreSQL · 表表达式与连接查询](https://www.postgresql.org/docs/current/queries-table-expressions.html)

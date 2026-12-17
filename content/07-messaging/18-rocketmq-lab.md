@@ -1,46 +1,68 @@
 ---
 id: rocket-lab
 title: 复现 RocketMQ 事务回查
-summary: 对照发件箱模式，验证生产者在本地提交后未能通知 Broker 时，消息如何恢复。
+summary: 对照发件箱模式，用本地 RocketMQ 5.x 复现「半消息已发出、本地提交后二次确认丢失」时的事务回查恢复过程。
 isMilestone: true
+milestoneBadge: 选修实战
 extra: true
 ---
 
-## 准备局部实验
+## 半事务消息与回查时序
 
-按文末 Docker 与 Go 示例启动 5.x 测试环境，确认 Proxy 端点与客户端配置相符。以下命令在 Broker 的 bin 目录执行，集群名按实际修改。事务主题与普通主题分开。 名称服务默认示例为 localhost:9876，若使用容器网络请改为实际 NameServer 地址。
+RocketMQ 的事务消息把「跨本地数据库提交与发 MQ」拆成了两阶段协议：生产者先发一条普通消费者**看不见**的「半消息（Half Message）」，成功后再执行本地数据库事务，最后根据结果通知 Broker 提交或回滚。如果第二步之后进程崩溃、没能把最终结果发给 Broker，Broker 就会定期主动向在线的同组生产者发起**事务状态回查（Transaction Check）**。
+
+```text RocketMQ 半事务消息 + 本地事务 + 事务回查时序图
+  Producer                        PostgreSQL                  RocketMQ Broker              Consumer
+     │                                 │                             │                        │
+     ├── 1. 发送 Half Message ────────▶│(不可见)                     │                        │
+     │◀─ 半消息保存成功 ───────────────┼─────────────────────────────┤                        │
+     │                                 │                             │                        │
+     ├── 2. BEGIN; 写订单 + 事务日志 ──▶│                             │                        │
+     │      COMMIT 成功                │                             │                        │
+     │                                 │                             │                        │
+     ├── 3. 二次确认 Commit ──X(进程崩溃/丢包，未送达 Broker)         │                        │
+     │                                 │                             │                        │
+     │◀─ 4. 超时未决，Broker 发起回查 ─┼─────────────────────────────┤                        │
+     ├── 5. 反查 transaction_log ─────▶│                             │                        │
+     │◀─ 查到 COMMITTED ───────────────┘                             │                        │
+     ├── 6. 回复 Commit ───────────────┼────────────────────────────▶│ 投递消息使之可见 ─────▶│
+```
+
+## 准备局部实验环境
+
+按照文末 Docker 快速启动指南拉起 RocketMQ 5.x（包含 NameServer、Broker 与 Proxy），确认 Proxy 地址（默认 `localhost:8081`）和 NameServer 地址（默认 `localhost:9876`）与 Go 示例配置相符。事务消息必须使用专用 Topic（`TRANSACTION` 类型），不能与普通消息混用。以下命令在 Broker 容器内或发行包 `bin` 目录执行，集群名按实际配置修改：
 
 ```sh RocketMQ · 创建事务主题
 sh mqadmin updateTopic -n localhost:9876 -c DefaultCluster -t GoTicketTx -a +message.type=TRANSACTION
 ```
 
-半消息在代理中已经有记录，但普通消费者还看不到。生产者随后执行本地业务事务，再通知代理让消息可见或撤销。若本地决定已经持久化、第二次通知却丢失，代理可以向生产者发起回查。这就是本节要复现的中断点。
+## 为回查保存一份可查询的事实
 
-## 为回查保存一份可查询的结果
+注意：发起事务回查的可能是另一个刚刚重启或扩容出来的同组生产者实例，因此**回查函数绝不能查本地内存 Map**，而必须查询共享数据库中的持久状态（例如直接查 `orders` 表是否存在，或在同事务中落一张 `tx_log(tx_key PRIMARY KEY, status)` 事务记录表）。
 
-发送半消息，再执行本地事务，把业务 ID 和事务结果持久化。正常情况按结果提交或回滚半消息。模拟提交结果未送达时，让在线生产者的检查器从主库查询，避免按本地内存猜测。
-
-```text 回查伪代码
-# 检查器逻辑示意，按实际 Go SDK 映射返回类型
+```text 回查检查器逻辑示意
 check(tx_key):
     state = read_durable_transaction_result(tx_key)
-    if state == committed: return COMMIT
-    if state == rolled_back: return ROLLBACK
+    if state == committed:
+        return COMMIT
+    if state == rolled_back:
+        return ROLLBACK
+    // 数据库超时或本地事务尚未落盘：返回 UNKNOWN，等待 Broker 下轮继续回查
     return UNKNOWN
 ```
 
-回查可能由另一台实例接到。用 tx_key 查询共享交易库，已确认提交才返回 COMMIT。数据库连接失败表示本次无法判断，应保留 UNKNOWN 并等待后续核实。超过平台回查期限仍没有结论时，需要由业务对账任务追踪该笔订单。
+如果连接数据库超时，无法区分「订单从未创建」还是「已提交但暂不可读」，必须老实返回 `UNKNOWN` 而不能猜 `ROLLBACK`，否则会把一笔已经收款成功的订单消息误删。超过最大回查次数仍未解决的记录，需要转入业务对账工单排查。
 
 ## 容易忽略的细节
 
-- 回查有次数和时间限制，未知状态不能无限等待。对超时记录设计告警和人工对账。此实验单独替换发件箱链路，避免同时发两条业务消息。
-- 如果回查遇到数据库超时，暂时无法区分订单从未创建和已提交但读不到。先记为未知并保留本次查询证据。恢复后按同一业务编号对照订单、消息和出票结果，再决定是否补发。
+- **事务消息与发件箱模式二选一**：本实验专门用来理解中间件层如何通过反向回查兜底双写一致；在 GoTicket 主线业务中已采用 PostgreSQL 事务发件箱，切勿在同一业务里同时发两套消息。
+- **消费端去重依然必需**：即使 Broker 确保提交后的消息最终可见，网络投递阶段仍可能重复投递，消费者必须继续沿用 `msg_id` 唯一约束防止重复出票。
 
 ## 实验：对比三种状态
 
-1. 以同一业务模板分别准备已提交、已回滚和暂时未知的本地事务。
-2. 测试时在已提交分支跳过主动二次确认，保留生产者在线响应检查。记录回查时间和消费者首次可见时间。
-3. 恢复未知记录的状态，检查后续回查与最终业务结果。
+1. 参照文末官方 Go 事务示例，分别构造「本地事务提交」「本地事务回滚」和「本地结果未知（模拟挂起）」三条分支，并把 `tx_key` 持久化到交易库表。
+2. 在「已提交」分支刻意注释或跳过主动二次确认，保持生产者进程在线响应回查，观察并记录 Broker 发起回查的时间以及消费者首次看到消息的时间。
+3. 将「未知」记录更新为已提交或已回滚，观察下一轮回查后消息被正式投递或彻底丢弃的最终结果。
 
 ## 验收清单
 
@@ -50,6 +72,6 @@ check(tx_key):
 
 ## 官方参考
 
-- [RocketMQ · Docker 部署](https://rocketmq.apache.org/zh/docs/quickStart/02quickstartWithDocker/)
-- [事务消息](https://rocketmq.apache.org/zh/docs/featureBehavior/04transactionmessage/)
-- [Go · 事务示例](https://github.com/apache/rocketmq-clients/blob/master/golang/example/producer/transaction/main.go)
+- [RocketMQ · Docker 快速部署指南](https://rocketmq.apache.org/zh/docs/quickStart/02quickstartWithDocker/)
+- [RocketMQ · 事务消息原理与回查机制](https://rocketmq.apache.org/zh/docs/featureBehavior/04transactionmessage/)
+- [RocketMQ · Go 客户端事务消息示例](https://github.com/apache/rocketmq-clients/blob/master/golang/example/producer/transaction/main.go)

@@ -44,6 +44,11 @@ services:
       - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
   rabbitmq:
     image: rabbitmq:4-management-alpine
@@ -57,6 +62,11 @@ services:
     ports:
       - "127.0.0.1:5672:5672"   # AMQP 协议端口
       - "127.0.0.1:15672:15672" # Web 管理控制台
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
   pg_data:
@@ -68,12 +78,12 @@ volumes:
 
 ## 逐项验证依赖
 
-在项目根目录运行。没有安装 k6 时先完成服务启动，进入并发实验前补装即可。练习结束使用 `docker compose -f deploy/docker/docker-compose.yml stop` 暂停容器并保留数据。
+在项目根目录运行以下命令逐项验证。k6 用于后续模块的高并发压测，如果本机尚未安装可按[k6 官方安装指南](https://grafana.com/docs/k6/latest/set-up/install-k6/)补装（如 macOS 使用 `brew install k6`）。练习结束时可用 `docker compose -f deploy/docker/docker-compose.yml stop` 暂停容器并保留数据。
 
 ```sh 本机终端 · Bash
 export COMPOSE_FILE=deploy/docker/docker-compose.yml
 docker compose up -d postgres
-docker compose exec postgres pg_isready -U goticket
+docker compose exec postgres pg_isready -U goticket -d goticket
 docker compose up -d redis rabbitmq
 docker compose ps
 docker compose exec redis redis-cli PING

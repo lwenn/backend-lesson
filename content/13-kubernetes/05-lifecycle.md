@@ -1,12 +1,14 @@
 ---
 id: '8.3'
 title: 配置管理与优雅生命周期
-summary: 配置管理、探针与 Go 进程退出。分清容器是否活着、能否接流量和是否完成启动。
+summary: 配置注入、探针与 Go 进程优雅退出，避免滚动更新与缩容时出现 502 竞态错误。
 ---
 
-## 三大探针与 Go 优雅停机（Graceful Shutdown）
+## Go 优雅停机与端点摘流竞态
 
-startupProbe 成功后再启用其他探针。readiness 失败通常让 Pod 暂停接收新流量，liveness 连续失败达到阈值会触发容器重启。终止时端点更新和进程退出可能并行。用 SIGTERM 触发 Shutdown，明确停止接流量与等待请求的时间预算。
+Kubernetes 终止一个 Pod 时，**发送 `SIGTERM` 给容器进程**与**从 `EndpointSlice` / `kube-proxy` / Ingress 摘除该 Pod IP** 是两条并行异步执行的路径。如果在收到 `SIGTERM` 的瞬间就立刻调用 `srv.Shutdown(ctx)` 关闭监听端口，节点或入口控制器可能还没来得及刷新转发规则，新来的请求依然会被送到正在退出的容器上，直接触发客户端 `502 Bad Gateway` 或连接重置。
+
+因此，收到 `SIGTERM` 后应当先将 `/readyz` 置为 `503` 停止对外宣称就绪，**等待一个短暂的摘流宽限期（例如 5 秒，或配合 Pod 模板的 `lifecycle.preStop` 等待）**，让正在传播的路由规则完成收敛并处理完在途请求，再调用 `srv.Shutdown(ctx)`：
 
 ```go 独立演示 · graceful/main.go
 package main
@@ -17,22 +19,32 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"syscall"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 func main() {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
 
 	var ready atomic.Bool
-    ready.Store(true)
-    mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
-        if !ready.Load() { w.WriteHeader(http.StatusServiceUnavailable); return }
-        w.WriteHeader(http.StatusOK)
-    })
-    srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5*time.Second}
+	ready.Store(true)
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	srv := &http.Server{
+		Addr:              ":8080",
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -45,32 +57,95 @@ func main() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
-    ready.Store(false)
 
-	slog.Info("shutting down gracefully...")
+	// 1. 先让 /readyz 返回 503，并留出等待 kube-proxy / Ingress 摘除端点的窗口
+	ready.Store(false)
+	slog.Info("draining traffic before shutdown...")
+	time.Sleep(5 * time.Second)
+
+	// 2. 停止接收新连接，等待已有在途请求处理完毕，再关闭数据库连接池等资源
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-
-	// 停止接收新连接，等待已有请求处理完毕，再关闭数据库连接池
 	if err := srv.Shutdown(ctx); err != nil {
 		slog.Error("forced shutdown", "err", err)
 	}
+	slog.Info("server stopped cleanly")
 }
 ```
 
-终止 Pod 时，端点状态变化和进程停止并非跨组件同步完成。入口可能还在使用旧连接。应用收到终止通知后需要停止接受新任务、等待在途请求，并在宽限期内完成日志和连接池收尾。若有后台任务，还要决定未完成消息是继续处理还是留给下一位消费者。
+在实际集群中，也可以把这段 5 秒等待放进 Pod 的 `lifecycle.preStop` 钩子（`preStop` 完成前不会发送 `SIGTERM`），但确保与应用的 `Shutdown` 超时之和小于 `terminationGracePeriodSeconds`（默认 30 秒，将在第 10 课实战中展开计算）。如果有后台消息消费者，还需在 `srv.Shutdown` 后通知 Worker 停止拉取新消息并等待当前事务提交。
 
-## ConfigMap 与 Secret
+## ConfigMap 与 Secret 完整注入示例
 
-把日志等级、队列名放进 ConfigMap，凭据交给受限 Secret 或外部保管服务。Base64 只是编码。配置最小读取权限，不把明文写进 Git。环境变量形式的配置要通过新进程加载，挂载文件变更还需要应用支持热加载。
+把日志级别、端口、队列名等非敏感配置放入 **ConfigMap**，把数据库密码、JWT 密钥等敏感凭据放入 **Secret**（注意 Secret 中的 Base64 只是编码而非加密，生产环境需配合 etcd 静态加密或外部密钥管理，且严禁把真实凭据明文提交到 Git）。
 
-环境变量在进程启动时确定，修改 ConfigMap 后已经运行的进程通常仍保留原值。挂载文件可能稍后更新，应用还要主动重新读取并验证。若更新不能被安全热加载，可以让配置版本随 Pod 模板改变，逐批替换实例。Secret 的读取权限应限定到真正使用它的工作负载。
+配置可通过 `envFrom` 批量注入为环境变量，也可通过 `volumes` + `volumeMounts` 挂载为容器内的文件：
+
+```yaml k8s/config-secret.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: goticket-config
+data:
+  LOG_LEVEL: "info"
+  QUEUE_NAME: "ticket.issue"
+  app.yaml: |
+    feature_seat_map: true
+    reserve_ttl_seconds: 300
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: goticket-secret
+type: Opaque
+stringData:
+  DATABASE_DSN: "postgres://goticket:lab-pass@postgres-svc:5432/goticket?sslmode=disable"
+  JWT_SIGNING_KEY: "replace-with-local-dev-secret"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: goticket-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: goticket-api
+  template:
+    metadata:
+      labels:
+        app: goticket-api
+    spec:
+      containers:
+        - name: server
+          image: goticket-api:lab-v1
+          envFrom:
+            - configMapRef:
+                name: goticket-config
+            - secretRef:
+                name: goticket-secret
+          volumeMounts:
+            - name: app-config-vol
+              mountPath: /etc/goticket
+              readOnly: true
+      volumes:
+        - name: app-config-vol
+          configMap:
+            name: goticket-config
+            items:
+              - key: app.yaml
+                path: app.yaml
+```
+
+环境变量在容器启动时固化，更新 `ConfigMap` 或 `Secret` 后，运行中的 Pod 不会自动刷新环境变量；若采用 `volumeMounts` 挂载文件，kubelet 会在几十秒内同步更新文件（前提是未使用 `subPath`），但应用程序仍需主动监听重载才生效。更可靠的工程做法是让配置哈希随 Pod 模板注解一起变更（例如 Helm 中注入 `checksum/config`），触发安全的滚动替换。
 
 ## 容易忽略的细节
 
-存活探针失败会让容器被重启。假设三个副本共用同一数据库，数据库短暂不可用时，重启三个进程无法恢复数据库，还会中断进行中的工作。若缺少依赖确实无法处理请求，可让就绪探针暂时失败。恢复后观察副本重新接流量，并确认重启次数没有增加。
+- 区分三个生命周期端点：`/healthz`（`livenessProbe`）只检查进程自身是否死锁；`/readyz`（`readinessProbe`）用于控制是否接流量（包括优雅停机摘流与依赖暂不可用）；下一课我们将专门分析探针参数调优与雪崩误杀问题。
+- 为 Secret 配置最小粒度的 RBAC 权限，仅允许真正需要读取该凭据的命名空间与 ServiceAccount 访问。
 
 ## 官方参考
 
-- [Kubernetes · 探针](https://kubernetes.io/docs/concepts/workloads/pods/probes/)
-- [Kubernetes · Secret](https://kubernetes.io/docs/concepts/configuration/secret/)
+- [Kubernetes · Pod 生命周期与优雅终止](https://kubernetes.io/zh-cn/docs/concepts/workloads/pods/pod-lifecycle/)
+- [Kubernetes · ConfigMap 配置](https://kubernetes.io/zh-cn/docs/concepts/configuration/configmap/)
+- [Kubernetes · Secret 密钥管理](https://kubernetes.io/zh-cn/docs/concepts/configuration/secret/)

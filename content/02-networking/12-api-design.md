@@ -1,27 +1,45 @@
 ---
 id: '1.4'
 title: 接口协议与通信方式
-summary: 从下单、查询与通知的交互过程比较 HTTP 资源接口、gRPC、SSE 和 WebSocket。
+summary: 系统掌握 RESTful 资源建模规范、HTTP 方法安全与幂等矩阵、四大通信协议决策树，以及 gRPC + Protobuf 强契约定义。
 ---
 
-## 四大通信协议选型矩阵
+## RESTful 规范与 HTTP 方法幂等矩阵
 
-把购票流程分成三次通信。提交订单需要一次可确认的应答，查询进度只要读当前状态，持续接收出票通知则需要长时间保持下行通道。三者可以使用不同接口。先确定谁会主动发消息、连接断开后怎样补回、双方能否同步升级，再比较序列化体积。
+对外暴露业务 API 时，**RESTful HTTP + JSON** 仍是首选，因为浏览器、移动端、第三方回调与运维工具（`curl`）全都能直接交互。规范的 REST 设计把 URL 当作**名词资源**，用 HTTP 方法表达动作：
 
-REST 是一种资源建模风格。比如 POST /api/v1/orders 创建订单，返回 201 和 Location 指向订单 42。GET /api/v1/orders/42 返回此刻的业务状态。一次 HTTP 交换已经结束，订单仍可以处于 PENDING。
+| HTTP 方法 | 语义与 URL 示例 | 安全性（不改状态） | 幂等性（执行 N 次同效果） | 常见状态码 |
+| --- | --- | --- | --- | --- |
+| `GET` | `GET /api/v1/orders/42`（查询） | 是 | 是 | `200` / `404` |
+| `POST` | `POST /api/v1/orders`（创建资源） | 否 | **默认否**（需配幂等键） | `201` + `Location` / `409` |
+| `PUT` | `PUT /api/v1/events/1`（全量替换） | 否 | 是 | `200` / `204` |
+| `PATCH` | `PATCH /api/v1/events/1`（局部更新） | 否 | 视实现而定 | `200` / `400` |
+| `DELETE` | `DELETE /api/v1/orders/42`（删除） | 否 | 是 | `204` / `404` |
 
-下面列出四种常见组合。REST 接口也可以使用其他表示格式，具体传输版本取决于两端协商。
+注意两个关键原则：
+1. **金额计算铁律**：所有金额字段（如 `price_cents`、`total_cents`）在接口 JSON、Protobuf 与数据库中一律使用**整型（单位：分）**或高精度 Decimal，严禁使用 `float64` 避免浮点精度丢失。
+2. **版本演进**：本项目约定在路径中带主版本（`/api/v1/...`）；向现有接口新增可选响应字段通常向后兼容，绝不可破坏已有字段的类型或语义。
 
-| 协议 | 序列化/传输 | 通信方向 | 典型生产场景 |
-| --- | --- | --- | --- |
-| RESTful HTTP | JSON / HTTP 1.1~3 | 请求与响应 | 对外开放 API、常规业务 CRUD 接口 |
-| gRPC | Protobuf 二进制 / HTTP/2 | 支持双向流式 | 需要强类型契约和流式通信的内部接口 |
-| SSE | 纯文本流 / HTTP | 服务端 → 客户端单推 | 大模型流式输出、实时日志/进度推送（需配合客户端重连和服务端补发） |
-| WebSocket | 二进制或文本帧 / TCP | 全双工双向实时 | IM 聊天、协同编辑、高频行情推送 |
+## 四大通信协议选型矩阵与决策树
+
+不同交互场景对延迟、通信方向和类型校验要求不同，可以按下面的决策矩阵选型：
+
+| 协议 | 序列化 / 传输层 | 通信方向 | 典型生产场景 | 后续深入课程 |
+| --- | --- | --- | --- | --- |
+| RESTful HTTP | JSON / HTTP 1.1~3 | 客户端发起请求-响应 | 对外开放 API、前端常规 CRUD | 模块 3 Web 框架 |
+| gRPC | Protobuf 二进制 / HTTP/2 | 请求-响应、支持双向流 | 内部微服务间强类型高吞吐调用 | [14-protobuf](#read/protobuf)、[15-grpc](#read/grpc) |
+| SSE | 纯文本流 / HTTP | 服务端 → 客户端单向推送 | 订单出票通知、大模型打字机流输出 | [13-sse](#read/sse) |
+| WebSocket | 二进制或文本帧 / TCP | 全双工双向实时推送 | 抢票排队实时看板、IM 聊天室 | [WebSocket 网关](#read/5.3) |
+
+```text 一分钟协议选择决策树
+需要“服务端主动推消息”吗？
+  ├── 否 (一问一答) ──▶ 对外/跨语言生态选 REST JSON；内部高性能强契约微服务间选 gRPC
+  └── 是 (长连接推送) ──▶ 只从服务端单向推选 SSE；需要高频双向交互选 WebSocket
+```
 
 ## gRPC + Protobuf 强契约定义实战
 
-使用 Protobuf 定义契约，生成 Go 客户端和服务端代码。演进时保留已有字段编号，删除的编号用 reserved 标记。比较 JSON 与 Protobuf 的实际消息大小和编解码耗时。
+对于内部服务通信，把接口契约写成 `.proto` 文件并纳入 Git 管理，服务端和客户端各自生成强类型代码，彻底避免手写 JSON 字段拼写错误。第 14、15 课将具体拆解其二进制编码和 RPC 状态码机制。
 
 ```protobuf api/proto/order/v1/order.proto
 syntax = "proto3";
@@ -36,18 +54,24 @@ message CreateOrderRequest {
   int64 user_id = 1;
   int64 sku_id = 2;
   int32 quantity = 3;
-  string idempotency_key = 4; // 幂等键
+  string idempotency_key = 4; // 幂等键：确保超时重试不产生重复订单
 }
 
 message CreateOrderResponse {
   string order_no = 1;
-  int64 total_cents = 2; // 金额统一用“分”整型存储，严禁使用 float/double
+  int64 total_cents = 2; // 单位：分
 }
 ```
 
-阅读定义时先找到 service 里的方法、请求和响应类型，再核对每个消息的字段编号。客户端存根负责把调用参数序列化并发送，服务端生成的接口交给业务实现。契约保证双方能解析字段，仍要在服务端验证身份、票数、价格和重复请求。将同一条订单分别编码并记录字节数，比较时排除不同业务字段造成的差异。
+如果本地安装了 `protoc` 以及 `protoc-gen-go` / `protoc-gen-go-grpc` 插件，只需执行 `protoc --go_out=. --go-grpc_out=. api/proto/order/v1/order.proto` 即可自动生成 Go 结构体和 `OrderServiceClient` / `OrderServiceServer` 接口。你可以拿同一份订单结构用 `proto.Marshal` 和 `json.Marshal` 分别编码，直接观察体积缩小几倍以及编解码零反射的差距。
 
 ## 容易忽略的细节
 
-- **金额计算铁律**：所有涉及货币金额的字段，接口与数据库均必须使用整型（单位：分）或高精度 Decimal 类型，严禁使用 IEEE 754 浮点数（`float64`）。
-- 本项目选择在路径中携带版本号（如 `/api/v1/orders`），版本号放在路径中是项目约定。增加字段时还要确认旧客户端如何处理未知字段。
+- **强契约不等于业务安全**：`.proto` 类型检查只能保证 `user_id` 是个整数，无法证明当前登录者真的有权代表这个 `user_id` 下单，也无法保证库存充足——鉴权、校验和防重仍须由服务端严格执行。
+- 无论 REST 还是 gRPC，**必须给客户端显式区分“参数错误（绝不重试）”与“网络超时/暂不可用（凭原幂等键查证或退避重试）”**。
+
+## 官方参考
+
+- [Protobuf · Proto3 语言指南](https://protobuf.dev/programming-guides/proto3/)
+- [gRPC · Go 快速入门与代码生成](https://grpc.io/docs/languages/go/quickstart/)
+- [RFC 9110 · HTTP 方法安全性与幂等性定义](https://www.rfc-editor.org/rfc/rfc9110#section-9.2)

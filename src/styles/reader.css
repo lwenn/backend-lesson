@@ -349,10 +349,173 @@ th + th {
   display: none;
 }
 .article section > :is(p, ul, ol, h3, blockquote) + :is(p, ol, ul, h3, blockquote),
-.article section > :is(.snip, .tablewrap) + * {
+.article section > :is(.snip, .tablewrap, .diagram-card) + * {
   margin-top: 1em;
 }
 .article section > p a {
   color: var(--accent);
   text-decoration: underline;
+}
+.diagram-card {
+  --dg-arrow: #788b9e;
+  --dg-neutral-bg: #f7f9fb;
+  --dg-neutral-bd: #cfd9e2;
+  --dg-teal-bg: #e4f7f2;
+  --dg-teal-bd: #1ba292;
+  --dg-green-bg: #e5f6ec;
+  --dg-green-bd: #2e9e68;
+  --dg-blue-bg: #e8f1ff;
+  --dg-blue-bd: #447ae0;
+  --dg-orange-bg: #fff3df;
+  --dg-orange-bd: #d9861f;
+  --dg-coral-bg: #ffece8;
+  --dg-coral-bd: #dc6355;
+  --dg-purple-bg: #f2ecff;
+  --dg-purple-bd: #835bd3;
+  margin-top: 18px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--paper);
+  overflow: hidden;
+}
+:root.dark .diagram-card {
+  --dg-arrow: #8da2b8;
+  --dg-neutral-bg: #1e2c3b;
+  --dg-neutral-bd: #394d61;
+  --dg-teal-bg: #143536;
+  --dg-teal-bd: #39bfb0;
+  --dg-green-bg: #163329;
+  --dg-green-bd: #45b97c;
+  --dg-blue-bg: #192b47;
+  --dg-blue-bd: #679af0;
+  --dg-orange-bg: #352717;
+  --dg-orange-bd: #e39b3e;
+  --dg-coral-bg: #392123;
+  --dg-coral-bd: #ea7d70;
+  --dg-purple-bg: #292140;
+  --dg-purple-bd: #a482eb;
+}
+.diagram-head {
+  padding: 10px 16px;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--sub);
+  background: var(--faint);
+  border-bottom: 1px solid var(--line);
+}
+.diagram-canvas {
+  padding: 16px 14px;
+  overflow-x: auto;
+  background: var(--paper);
+}
+.diagram-svg {
+  display: block;
+  width: 100%;
+  min-width: 600px;
+  height: auto;
+  margin: 0 auto;
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC',
+    sans-serif;
+}
+.dg-lane {
+  fill: var(--faint);
+  stroke: var(--line);
+  stroke-width: 1.2;
+}
+.dg-lane-teal {
+  fill: color-mix(in srgb, var(--dg-teal-bg) 42%, var(--paper));
+  stroke: color-mix(in srgb, var(--dg-teal-bd) 35%, var(--line));
+}
+.dg-lane-blue {
+  fill: color-mix(in srgb, var(--dg-blue-bg) 42%, var(--paper));
+  stroke: color-mix(in srgb, var(--dg-blue-bd) 35%, var(--line));
+}
+.dg-lane-orange {
+  fill: color-mix(in srgb, var(--dg-orange-bg) 42%, var(--paper));
+  stroke: color-mix(in srgb, var(--dg-orange-bd) 35%, var(--line));
+}
+.dg-lane-coral {
+  fill: color-mix(in srgb, var(--dg-coral-bg) 42%, var(--paper));
+  stroke: color-mix(in srgb, var(--dg-coral-bd) 35%, var(--line));
+}
+.dg-lane-purple {
+  fill: color-mix(in srgb, var(--dg-purple-bg) 42%, var(--paper));
+  stroke: color-mix(in srgb, var(--dg-purple-bd) 35%, var(--line));
+}
+.dg-lane-label {
+  font-size: 12px;
+  font-weight: 620;
+  fill: var(--muted);
+}
+.dg-box rect {
+  stroke-width: 1.5;
+}
+.dg-neutral rect {
+  fill: var(--dg-neutral-bg);
+  stroke: var(--dg-neutral-bd);
+}
+.dg-teal rect {
+  fill: var(--dg-teal-bg);
+  stroke: var(--dg-teal-bd);
+}
+.dg-green rect {
+  fill: var(--dg-green-bg);
+  stroke: var(--dg-green-bd);
+}
+.dg-blue rect {
+  fill: var(--dg-blue-bg);
+  stroke: var(--dg-blue-bd);
+}
+.dg-orange rect {
+  fill: var(--dg-orange-bg);
+  stroke: var(--dg-orange-bd);
+}
+.dg-coral rect {
+  fill: var(--dg-coral-bg);
+  stroke: var(--dg-coral-bd);
+}
+.dg-purple rect {
+  fill: var(--dg-purple-bg);
+  stroke: var(--dg-purple-bd);
+}
+.dg-box .dg-badge {
+  fill: var(--paper);
+  stroke: none;
+  opacity: 0.9;
+}
+.dg-badge-text {
+  font-size: 10.5px;
+  font-weight: 650;
+  fill: var(--ink);
+}
+.dg-title {
+  font-size: 13px;
+  font-weight: 650;
+  fill: var(--ink);
+}
+.dg-sub {
+  font-size: 11px;
+  fill: var(--sub);
+}
+.dg-line {
+  fill: none;
+  stroke: var(--dg-arrow);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.dg-line-accent {
+  stroke: var(--accent);
+}
+.dg-line-warn {
+  stroke: var(--dg-coral-bd);
+}
+.dg-label {
+  font-size: 11px;
+  font-weight: 560;
+  fill: var(--sub);
+}
+.dg-label-warn {
+  fill: var(--dg-coral-bd);
 }

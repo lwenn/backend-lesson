@@ -1,6 +1,6 @@
 # Go 服务端开发指南 · GoTicket
 
-[在线手册](https://lwenn.github.io/backend-lesson/) 围绕票务项目讲解 Go 服务端开发，面向有编程基础、第一次系统学习服务端的开发者。全书含 15 个模块、218 节课，其中 30 节有实战验收清单，另有 52 篇[组件指南](https://lwenn.github.io/backend-lesson/#library)。页面用 React 19、TypeScript 和 Vite 实现，无需数据库或后端服务。
+[在线手册](https://lwenn.github.io/backend-lesson/) 围绕票务项目讲解 Go 服务端开发，面向有编程基础、第一次系统学习服务端的开发者。全书含 15 个模块、217 节课，其中 30 节有实战验收清单，另有 52 篇[组件指南](https://lwenn.github.io/backend-lesson/#library)。页面用 React 19、TypeScript 和 Vite 实现，无需数据库或后端服务。
 
 ## 建议学习顺序
 

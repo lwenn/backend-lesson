@@ -2,6 +2,7 @@ import { memo } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { CodeBlock } from './CodeBlock'
+import { Diagram } from './Diagram'
 
 const components: Components = {
   pre({ node, children }) {
@@ -10,6 +11,9 @@ const components: Components = {
     const lang = String(code.properties.className ?? '').replace(/^language-/, '')
     // remark appends one newline to fenced code, which shouldn't enter the clipboard.
     const content = code.children[0].value.replace(/\n$/, '')
+    if (lang === 'diagram') {
+      return <Diagram name={content.trim()} caption={String(code.data?.meta ?? '')} />
+    }
     return <CodeBlock code={{ content, lang, filename: code.data?.meta || lang || '代码' }} />
   },
   table({ children }) {

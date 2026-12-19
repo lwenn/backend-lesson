@@ -1,102 +1,88 @@
 ---
 id: db-newsql-multiraft
-title: 阶段五（下）：原生分布式 NewSQL 与 Multi-Raft 高并发原理
-summary: 解析 Shared-Nothing 原生分布式数据库架构，深度回答“为什么共识算法 Raft 也能扛住几十万至百万级 QPS”及工程物理边界。
+title: 阶段五（下）：原生分布式 NewSQL 与演进选型
+summary: 解析 Shared-Nothing 原生分布式数据库（TiDB / OceanBase）的 Multi-Raft 写入流水线、多层读扩展与物理上限，建立全阶段终极选型矩阵。
 ---
 
-## 原生分布式 NewSQL 架构全景
+## 原生分布式架构全景（Shared-Nothing）
 
-当单一核心表数据量膨胀到数十亿行 / 数十 TB、写入 TPS 突破单台顶级物理机上限，且团队被手动分库分表的跨片查询与扩容折磨得不堪重负时，就需要演进到 **Shared-Nothing 原生分布式数据库（NewSQL）**，代表产品为 **TiDB、OceanBase、CockroachDB、Google Spanner**。
+当单一核心业务表的数据量逼近**数十亿行 / 数十 TB**、单库写入 TPS 突破顶级单机物理极限，且手工分库分表的跨片查询与扩容成本已难以承受时，架构进入阶段五的另一条路线——**原生分布式数据库（NewSQL / Shared-Nothing）**，代表产品包括 **TiDB、OceanBase、CockroachDB、Google Spanner**。
 
-以经典的 TiDB 架构为例（OceanBase 等核心原理高度同源），它通过四层解耦协作彻底打破单机物理边界：
+以典型的 TiDB 架构为例（OceanBase 等同类系统在核心原理上高度同源），它通过四层协作将自动分片、跨片 ACID 事务与高可用容灾全部封装进数据库内核：
 
-```text 原生分布式数据库四层协作架构（以 TiDB 为例）
-                  ┌──────────────────────┐         ┌────────────────────────┐
- 业务 SQL ──────▶ │ 无状态 SQL 计算层     │ ◀─────▶ │ 全局调度与授时中心 (PD)  │
- (LVS / NLB)      │ (TiDB Server × N)    │  获取    │ · TSO 全局单调时间戳    │
-                  └──────────┬───────────┘  路由/   │ · 监控热点与自动 Rebalance│
-                             │  TSO + 2PC   TSO    └────────────────────────┘
-              ┌──────────────┴──────────────┐
-              ▼                             ▼ (Raft Learner 异步实时同步)
-┌──────────────────────────────────┐   ┌───────────────────────────────┐
-│ 行存 Multi-Raft 集群 (TiKV × M)  │   │ 独立列存 HTAP 节点 (TiFlash)  │
-│ · 按主键切分 96MB Region × 数万个 │   │ · 专接复杂聚合与实时报表分析   │
-│ · 每个 Region 独立 3/5 副本 Raft │   │ · 彻底隔离 TP 与 AP 资源争抢  │
-└──────────────────────────────────┘   └───────────────────────────────┘
+```diagram 原生分布式 NewSQL（Shared-Nothing）Multi-Raft 与读写卸载架构
+newsql-multiraft-architecture
 ```
 
-四层各自解决的关键痛点如下：
+1. **无状态 SQL 计算层**：不持久化业务数据，前端挂 LVS/NLB 负载均衡。连接数打满或复杂 SQL 计算吃紧时，水平增加计算节点即可秒级分担，也可以将部分计算节点隔离为专用只读入口。
+2. **Multi-Raft 自动分片存储层**：底层 KV 存储将数据按主键字典序自动切分为固定大小的连续区间（TiDB 称 **Region**，默认 96MB；OceanBase 称 **Tablet**）。每个分片独立运行 3 副本或 5 副本 **Raft / Paxos** 共识组，Leader 均匀分散在几十上百台存储节点上。
+3. **全局授时（TSO）+ MVCC + 优化 2PC**：全局调度中心（PD / Placement Driver）内置高精度授时服务（TSO）分配全局单调时间戳。读请求携带 `start_ts` 读取各分片对应的 **MVCC 多版本快照**，读写完全无锁；写事务采用去中心化的 **Percolator 2PC 模型**（Prewrite 并发锁 Key 并选定 Primary Key，Commit 只需提交 Primary Key 即宣告全局生效），现代版本进一步引入 **Async Commit** 与单分片 **1PC** 大幅削减跨节点网络往返。
+4. **自动热点调度与 HTAP 隔离**：PD 持续监控各 Region 的 QPS 与容量，热点自动触发 **Split（分裂）** 并迁主至低负载机器；同时通过非投票的 **Raft Learner** 将行存增量实时同步至独立列存节点（如 TiFlash），彻底隔离在线交易（TP）与实时聚合分析（AP）。
 
-1. **无状态计算层**：SQL 节点不持久化业务数据，连接数打满或复杂 SQL 耗尽 CPU 时，直接水平扩容挂载负载均衡即可。
-2. **Multi-Raft 分片并发写**：底层 KV 存储将数据按主键字典序切分为固定大小的连续区间（TiDB 称 **Region**，默认 96MB；OceanBase 称 **Tablet**）。每个分片独立运行 3 副本或 5 副本共识组，Leader 均匀打散到几十上百台物理机上，**并发写入随机器数近似线性增长**。
-3. **全局授时（TSO）+ MVCC + 优化 2PC**：PD 内置高精度 TSO 授时服务，读操作只需携带 `start_ts` 读各分片对应的 **MVCC 多版本快照**，读写完全无锁互不阻塞；写入采用去中心化的 **Percolator 2PC 模型**（Prewrite 并发锁 Key 并选 Primary Key，Commit 只需提交 Primary Key 即宣告整个分布式事务生效），现代版本进一步引入 **Async Commit** 与单分片 **1PC** 优化大幅削减网络往返（传统 2PC 痛点见[两阶段提交](#read/two-phase)）。
-4. **自动热点调度与 HTAP 隔离**：PD 监控到热点 Region 时自动触发 **Split（分裂）** 并迁移 Leader 至低负载节点，全程对业务透明；同时通过 **Raft Learner** 将行存增量实时同步到列存节点（如 TiFlash），在线交易与实时分析互不干扰。
+## 共识层高吞吐写入原理
 
-## 核心追问：Raft 共识那么重，为什么能撑起百万 QPS？
+原版论文中的单组 Raft 写入上限通常仅在数千到 1~2 万 ops/s，受限于单 Leader 串行定序、跨机 RTT 与磁盘 `fsync`。原生分布式数据库能支撑几十万乃至百万级 QPS，核心在于**将单次请求延迟（RT）与集群总吞吐（QPS）彻底解耦**，通过三层工程优化压榨硬件极限：
 
-单组原版 Raft 的写入上限确实不高（例如单 Raft 组的 `etcd` 通常在数千到 1~2 万 ops/s），因为它受限于单 Leader 串行定序、跨机网络 RTT 和磁盘 `fsync`。原生分布式数据库并没有打破物理定律，而是**把“单次请求的延迟（RT）”与“整个集群的吞吐（QPS）”彻底解耦**，通过四层工程手段把共识开销摊薄到了极致。
+1. **宏观 Multi-Raft 化整为零**：将一张 10TB 大表切成数万个互不重叠的 Region，每个 Region 拥有独立 Raft 组与 Leader。不同 Key 的写入落在不同 Region 上毫无锁竞争，每台物理机同时承载部分 Region 的 Leader 与另一些 Region 的 Follower，总写吞吐随存储节点数近似线性放大。
+2. **微观单组 Raft 五项流水线改造**：
+   - **Batch（组提交）**：将亚毫秒窗口内到达的几十上百条写入打包成一个 Batch，共享**一次网络 RPC 与一次磁盘 `fsync`**，单条成本骤降两个数量级。
+   - **Pipeline（流水线并发发送）**：Leader 发出 `Batch 1` 后不等 ACK，持续将后续 Batch 推入网络管道填满带宽。
+   - **Parallel Append（主从并行落盘）**：Leader 写本地日志的同时异步发送给 Follower，网络传输与磁盘刷盘完全重叠。
+   - **Async Apply（共识与应用解耦）**：多数派确认 `Committed` 后即推进后续共识，把写入底层 KV 状态机交由独立 Apply 线程池异步完成。
+   - **底层 LSM-Tree 顺序写**：WAL 与状态机存储（如 RocksDB）全链路采用 Append-Only 纯顺序写，消除随机 I/O。
+3. **控制海量 Raft 组的管理开销**：绝不采用“一 Region 一线程”，而是以与 CPU 核数相当的事件驱动线程池（**BatchSystem**）轮询驱动活跃 Region 并合并刷盘；冷 Region 自动进入**休眠（Hibernated Regions）**停止心跳；同一对物理机间数千个 Region 的心跳与日志复用到统一长连接与批量 RPC 中，杜绝小包风暴。
 
-### 一、宏观化整为零：Multi-Raft 把单点串行变万组并行
+## 多层级读扩展机制与真实物理天花板
 
-过去 1 张 10TB 大表只有 1 个主库承接全部写入；在 Multi-Raft 下，它被自动切分成 10 万个互不重叠的 Region，每个 Region 拥有独立的 Raft Group 和 Leader：
+为了支撑大规模读并发，原生分布式数据库在存储层构建了四级由强到弱的读卸载路径（线性一致读底层原理可回顾[Raft 的任期与提交点](#read/raft)）：
 
-- 不同 Key 的写入落入不同 Region，彼此毫无锁竞争，无需互相等待定序；
-- 每台物理机同时既是部分 Region 的 Leader，又是另一些 Region 的 Follower。哪怕单组 Raft 只扛 5,000 TPS，50 台物理机承载数万个分散的 Raft 组，整体并发写吞吐就能轻松冲上几十万乃至百万 TPS。
+| 读扩展机制 | 核心原理 | 一致性级别 | 适用场景 |
+| --- | --- | --- | --- |
+| **Region 分片打散** | 数据与内存 Cache 均匀分布至多台存储节点 | 线性一致 | 海量数据整体总读吞吐随节点线性扩展 |
+| **Leader ReadIndex / LeaseRead** | 不写 Raft 日志，靠轻量心跳确认或单调时钟租约直接读本地引擎 | 线性一致 | 常规高并发强一致点查 |
+| **Follower Read** | Follower 向 Leader 批量请求 ReadIndex 确认最新提交点后读本地 | 线性一致 | 单分片读并发放大 3 ~ 5 倍，盘活备副本算力 |
+| **Raft Learner + Stale Read** | 非投票只读副本不增大写 Quorum；MVCC 历史快照读（`AS OF TIMESTAMP`）校验本地 Safe-TS 直接返回 | 最终一致 | 跨机房读、HTAP 报表，完全绕开 TSO 与 Leader 实现零 RTT 读 |
 
-### 二、微观压榨：对论文原版 Raft 的五项工业级魔改
+但原生分布式并非物理意义上的“无限扩展”，在超大规模生产中依然存在三条客观天花板：
 
-即便拆成 Multi-Raft，若单个 Raft 组仍按论文“来一条 → 落盘 → 发 RPC → 等多数派 → 应用 → 再处理下一条”执行，单组吞吐依然极低。工业级引擎（TiKV、SOFAJRaft、OceanBase）在单组内部做了五项关键流水线改造：
+1. **单行 / 单 Region 极端热点依然是死穴**：Multi-Raft 依赖流量能打散到不同 Region。若 10 万 QPS 的抢票扣减或热点读全部砸向**同一张表的同一行**，写入会退化回单组 Raft 锁竞争，读取也无法靠无限加 Learner 解决（Leader 日志扇出出口网卡带宽会瞬间打满）。极端单点热点仍必须前置 **Redis + L1 本地缓存**或排队削峰化解。
+2. **单次事务物理延迟下限（高吞吐 ≠ 亚毫秒低延迟）**：跨分片写入绕不开“取 TSO + 跨节点 Raft 多数派落盘 + 2PC 提交”的网络 RTT，单次写 RT 通常在 **2ms ~ 5ms**，难以匹敌同机房单机或存算分离的亚毫秒延迟。
+3. **全局授时（TSO）与 Leader ReadIndex 开销**：强一致读写均依赖 TSO 授时（尽管支持批量聚合与 Local TSO 优化）与 Leader 协调，只有允许数秒延迟的 `Stale Read` 能完全绕开中心节点。
 
-```text 原版串行 Raft（上） vs 工业级 Batch + Pipeline + Parallel Append（下）
-[串行 Raft]  Req1 ──▶ 落盘 ──▶ RPC ──▶ 等 ACK ──▶ Apply ──▶ 才能处理 Req2（大量空等 RTT！）
+## 终极选型矩阵与原生分布式避坑清单
 
-[工业流水线]
-  Req1..100 ─▶ 打包 Batch1 ─┬─(Parallel Append)─▶ Leader 顺序写 LSM WAL
-                            └───────────────────▶ Pipeline 立即连续发送 Batch1, Batch2, Batch3...
-                                                    └─▶ 多数派 ACK 提交后 ──▶ Async Apply 线程池异步写 KV
-```
+把阶段四与阶段五的三种大规模方案放在同一坐标系下对比，即可清晰划定各自的最佳选型边界：
 
-1. **Batch（组提交）**：将亚毫秒窗口内到达的几十上百条并发写打包成一个 Batch，只发起**一次网络 RPC** 与**一次磁盘 `fsync`**，单条请求的落盘与网络成本骤降两个数量级。
-2. **Pipeline（流水线并发发送）**：Leader 发出 `Batch 1` 后绝不傻等 Follower 返回 ACK，直接把 `Batch 2`、`Batch 3` 连续推入网络管道，像传送带一样填满网络带宽。
-3. **Parallel Append（主从并行落盘）**：Leader 把日志写往本地磁盘的**同一瞬间**，异步把日志发往 Follower，让主从磁盘 `fsync` 与网络传输完全重叠，直接砍掉近一半提交延迟。
-4. **Async Apply（共识与应用解耦）**：多数派确认日志持久化（`Committed`）后逻辑上即已生效，将日志真正写入底层 KV 引擎交给独立 **Apply 线程池异步执行**，不阻塞 Raft 主线程推进后续共识。
-5. **底层 LSM-Tree 纯顺序写**：抛弃传统 B+ 树原地随机修改数据页，Raft WAL 与 KV 引擎（如 RocksDB）均采用 **Append-Only 纯顺序写**，配合 NVMe SSD 榨干硬件 IOPS。
+| 对比维度 | 水平分库分表（阶段四） | 云原生存算分离（阶段五·上） | 原生分布式 NewSQL（阶段五·下） |
+| --- | --- | --- | --- |
+| **底层范式** | 应用/中间件手动分片 + 多套单机库 | **Shared-Storage**（共享多副本存储） | **Shared-Nothing**（Multi-Raft 自动分片） |
+| **单次事务延迟（RT）** | 单分片极低；跨片极差 | **极低（亚毫秒 ~ 1ms）**，无 2PC/TSO | **略高（数毫秒）**，含 TSO/Raft/2PC RTT |
+| **SQL 兼容与业务侵入** | **侵入极高**（禁跨片 JOIN/深分页） | **近乎 100% 兼容**，业务零改造 | **高兼容，需规避热点与大事务** |
+| **读并发与存储上限** | 依赖手工扩容与 CQRS 异构 | **百 TB 共享存储 + 秒级弹只读节点** | **PB 级存储 + 自动 Rebalance / Stale Read** |
+| **写并发上限** | 随物理分片数扩展 | **单主上限**（日志下推比传统快 3~5 倍） | **随节点数近似线性横向扩展** |
+| **起步成本与运维** | 后期扩容与对账运维极重 | **起步极低**（小规格按量弹性） | **底座较重**（起步需多台高配物理机） |
+| **最佳适用边界** | 自建 IDC 存量体系、单点 RT 极敏感 | **总量 10TB 内、单库写数万 TPS 内**（多数企业 OLTP 首选） | **单表数十亿行 / 数十 TB、写破单机极限**或需实时 HTAP |
 
-### 三、防“万组反噬”：避免海量 Raft 组把自己拖垮
+### 上线原生分布式前必检三项适配
 
-单台物理机同时跑 1 万个 Raft 组，若每组起一个线程、每 100ms 发一次心跳，上下文切换和网络小包风暴瞬间就能打爆机器。工业界靠三项设计消除管理开销：
-
-- **事件驱动线程池（BatchSystem）**：绝不是“一个 Raft 组一个线程”，而是用与 CPU 核数相当的固定 Poll 线程池轮询驱动所有活跃 Region，并把同一批唤醒的多个 Region 日志合并成一次底层 `fsync`。
-- **Region 休眠机制（Hibernated Regions）**：一段时间无读写流量的冷 Region 自动休眠，**彻底停止心跳广播与选举计时器**，有新请求再按需唤醒。
-- **跨节点心跳与 RPC 聚合**：物理机 A 与 B 之间可能有几千个 Region 主从关系，底层通信将发往同一目标节点的心跳与日志消息合并复用在一条长连接与批量 RPC 中，杜绝小包风暴。
-
-### 四、读链路加速：高并发读不走 Raft 日志
-
-读多写少场景下，若读请求也要写盘走共识，QPS 根本起不来。现代 Raft 引擎对线性一致读做了三级卸载（详见[Raft 的任期与提交点](#read/raft)）：
-
-- **ReadIndex**：Leader 不写任何日志，只记下当前 `commitIndex`，发一轮极轻量心跳确认自己仍合法后，待状态机应用到该索引直接读本地引擎返回。
-- **LeaseRead（租约读）**：基于单调时钟租约机制，在租约有效期内确定不会选出新 Leader，**连心跳确认都省去**，实现零网络 RTT 强一致读（需严防时钟漂移与长 GC 停顿，见[时钟偏差与因果关系](#read/clock-skew)）。
-- **Follower Read**：读热点高的 Region 允许从 Follower 发起 ReadIndex 承接读流量，将单分片读并发放大 3 ~ 5 倍。
-
-## 坦诚的工程边界：Multi-Raft 解决不了什么？
-
-把这套机制拆透后，必须牢记两条清醒的架构底线：
-
-1. **高 QPS（吞吐）≠ 极低延迟（RT）**：Batch 与 Pipeline 换来的是极高**吞吐量**，但单次写入的物理延迟底线客观存在（取 TSO + 跨节点 Raft 多数派落盘 + 2PC 提交，通常在 **2ms ~ 5ms** 左右），很难像同机房单机 MySQL 或存算分离那样做到亚毫秒级。
-2. **单行 / 单分片极端热点依然是死穴**：Multi-Raft 的前提是流量能被打散到足够多的 Region 上。如果 10 万 QPS 的抢票扣减全部砸向**同一张表的同一行库存记录**（全部落进同一个 Region 且抢同一把行锁），Multi-Raft 完全无能为力，性能会退化回单组 Raft 甚至更差——这类极端单点热点，依然必须靠前置 Redis 内存扣减、请求合并或队列排队来化解。
+- **消灭自增主键尾部热点**：由于底层按主键 Range 切分 Region，单调递增的 `AUTO_INCREMENT` 主键会把全部新插入订单压到最后一个 Region 打爆单机。必须改用打散主键（如 TiDB 的 `AUTO_RANDOM`、位反转雪花 ID 或显式 Hash 前缀）。
+- **严控大事务**：单条事务修改几十万行会在内存堆积大量锁并跨越数百个 Region，引发严重锁冲突与 2PC 超时，批量订正仍须拆分为每批数百至数千行的小事务。
+- **按一致性需求分级读卸载**：后台列表、历史账单与商品浏览合理启用 `Follower Read` / `Stale Read`，避免把所有读流量无差别压向 Leader 与 TSO。
 
 ## 独立练习
 
-1. 如果你在 TiDB / CockroachDB 中把订单表的主键直接设计为单调递增的 `BIGINT AUTO_INCREMENT`，当写入并发突然升到 5 万 TPS 时，加 10 台存储节点能缓解写入瓶颈吗？为什么？
-2. 工业级 Raft 里的 **Async Apply** 会不会导致用户刚提交成功，立刻读这台 Leader 却读不到自己刚写的数据？
+1. 一家中型票务/电商交易库总容量 4TB，日常写入 3,000 TPS，大促峰值写 1.2 万 TPS、读 25 万 QPS，存在大量复杂多表 `JOIN`，研发团队 8 人。在「水平分库分表」、「云原生存算分离」和「自建原生分布式集群」之间应如何选型？
+2. 在 TiDB / CockroachDB 中，如果一张核心订单表仍使用单调递增的 `BIGINT AUTO_INCREMENT` 主键，写入突发至 5 万 TPS 时，横向增加 10 台存储节点能否立刻缓解写入瓶颈？为什么？
 
 ## 参考解答
 
-1. 不能缓解。因为原生分布式数据库底层按主键 **Range（字典序区间）** 切分 Region，单调递增主键会让所有新插入订单永远落在**最后一个 Region** 上，无论集群加多少台机器，全部写流量依然集中打爆这一台存储节点。必须改用打散主键（如 `AUTO_RANDOM`、雪花 ID 位反转或显式 Hash 前缀）。
-2. 不会。虽然写入磁盘共识完成后就异步交给 Apply 线程写入 KV 引擎，但在返回给客户端或处理后续线性一致读（`ReadIndex`）时，引擎会等待本地状态机的 `appliedIndex` 追平该笔提交的 `commitIndex` 才返回数据，从而在不阻塞后续日志共识的前提下严格守住线性一致性。
+1. 首选**云原生存算分离（Aurora / PolarDB / TDSQL-C）+ 前置 Redis 缓存**。4TB 容量与 1.2 万峰值写 TPS 远在一台高配存算分离主库（日志下推可扛数万 TPS）的能力区间内；大促 25 万读 QPS 可由缓存与秒级弹出的只读节点轻松消化；同时保持 100% SQL 兼容，8 人团队无需承担分库分表重构或重型分布式集群的运维负担。
+2. 不能缓解。底层存储按主键字典序做 Range 分片，单调递增主键会让所有新写入持续集中落在**最后一个 Region** 上，新加入的 10 台机器完全分担不到写入热点。必须将主键改造为打散分布（如 `AUTO_RANDOM`）使新写入均匀落入多个 Region。
 
 ## 官方参考
 
-- [TiDB 官方文档 · TiKV 分布式存储与 Multi-Raft 架构](https://docs.pingcap.com/zh/tidb/stable/tidb-storage/)
-- [TiDB 官方文档 · 乐观/悲观事务与 Percolator / Async Commit](https://docs.pingcap.com/zh/tidb/stable/transaction-overview/)
-- [SOFAJRaft · 日志复制 Pipeline 与批量提交设计](https://www.sofastack.tech/projects/sofa-jraft/overview/)
+- [TiDB 官方文档 · TiKV 分布式存储与 Multi-Raft 原理](https://docs.pingcap.com/zh/tidb/stable/tidb-storage/)
+- [TiDB 官方文档 · Percolator 事务模型与 Async Commit](https://docs.pingcap.com/zh/tidb/stable/transaction-overview/)
+- [TiDB 官方文档 · Follower Read 与 Stale Read 读优化](https://docs.pingcap.com/zh/tidb/stable/stale-read/)
+- [TiDB 官方文档 · AUTO_RANDOM 消除写入热点](https://docs.pingcap.com/zh/tidb/stable/auto-random/)
+- [OceanBase 官方文档 · 多副本与读写分离架构](https://www.oceanbase.com/docs/common-oceanbase-database-cn-1000000000218020)

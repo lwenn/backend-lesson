@@ -14,6 +14,14 @@ const extraTerms: Record<string, string> = {
   redis: '缓存',
   mysql: '数据库 innodb',
   outbox: '事务发件箱',
+  'db-evolution-roadmap': '数据库演进 高并发 单机 削峰',
+  'db-cache-architecture': '穿透 击穿 雪崩 一致性 cache-aside cdc',
+  'db-read-write-splitting': '读写分离 一主多从 multi-az failover 脑裂 writeset',
+  'db-vertical-splitting': '垂直分库 垂直分表 钟摆效应 cqrs',
+  'db-horizontal-sharding': '水平分片 分库分表 基因法 虚拟槽位 倍增扩容 一致性哈希',
+  'db-shared-storage': '存算分离 aurora polardb tdsql-c rdma page-server',
+  'db-newsql-multiraft': 'newsql tidb oceanbase multi-raft pipeline batch',
+  'db-distributed-reads-and-selection': 'follower-read stale-read learner tso 选型',
 }
 const index = chapters.map((c) => ({
   c,

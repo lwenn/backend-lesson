@@ -1,15 +1,15 @@
 # Go 服务端开发指南 · GoTicket
 
-[在线手册](https://lwenn.github.io/backend-lesson/) 围绕票务项目讲解 Go 服务端开发，面向有编程基础、第一次系统学习服务端的开发者。全书含 14 个模块、210 节课，其中 30 节有实战验收清单，另有 52 篇[组件指南](https://lwenn.github.io/backend-lesson/#library)。页面用 React 19、TypeScript 和 Vite 实现，无需数据库或后端服务。
+[在线手册](https://lwenn.github.io/backend-lesson/) 围绕票务项目讲解 Go 服务端开发，面向有编程基础、第一次系统学习服务端的开发者。全书含 15 个模块、218 节课，其中 30 节有实战验收清单，另有 52 篇[组件指南](https://lwenn.github.io/backend-lesson/#library)。页面用 React 19、TypeScript 和 Vite 实现，无需数据库或后端服务。
 
 ## 建议学习顺序
 
 | 模块 | 重点 | 交付物 |
 | --- | --- | --- |
 | 01–03 | Go、网络、Web 框架和分层 | 能处理请求、校验输入、区分错误的 API |
-| 04–06 | PostgreSQL、Redis、认证和授权 | 并发库存对账、请求重放和订单权限测试 |
-| 07–10 | 消息投递、分布式系统、搜索分析和测试 | 重投与故障演练、查询计划和回归报告 |
-| 11–14 | 部署、可观测性、Kubernetes、GitOps 和系统设计 | 可回退的发布记录与完整抢票验收报告 |
+| 04–07 | PostgreSQL、数据库高并发演进、Redis、认证和授权 | 并发库存对账、数据库演进选型、请求重放和订单权限测试 |
+| 08–11 | 消息投递、分布式系统、搜索分析和测试 | 重投与故障演练、查询计划和回归报告 |
+| 12–15 | 部署、可观测性、Kubernetes、GitOps 和系统设计 | 可回退的发布记录与完整抢票验收报告 |
 
 从[第一个接口](https://lwenn.github.io/backend-lesson/#read/0.1)开始。也可先用 [examples/booking](examples/booking/) 在本机走完下单、重试和异步出票。示例需要 Go 1.23+，只用标准库，采用内存存储和模拟身份。数据库、多实例和消息队列由后续课程逐步引入，完整系统需要读者按实验要求实现。
 

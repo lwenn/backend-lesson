@@ -3,7 +3,7 @@ import { test, expect } from '@playwright/test'
 
 test('子路径、章节刷新、笔记和学习记录', async ({ page }) => {
   await page.goto('./')
-  await expect(page.locator('.mod')).toHaveCount(14)
+  await expect(page.locator('.mod')).toHaveCount(15)
   await page.getByRole('link', { name: '开始学习' }).click()
   await expect(page).toHaveURL(/\/backend-lesson\/#read\/0\.1$/)
   await page.getByRole('button', { name: '收藏章节' }).click()
@@ -64,7 +64,7 @@ test('离线手册是完整的生产文件，不包含个人笔记', async ({ pa
 
 test('全站搜索和组件库与课程互相链接，练习答案默认折叠', async ({ page }) => {
   await page.goto('./')
-  await expect(page.locator('.mod')).toHaveCount(14)
+  await expect(page.locator('.mod')).toHaveCount(15)
   await page.keyboard.press('Control+k')
   await page.locator('.searchbar input').fill('gorm')
   await expect(page.locator('.result').first()).toHaveAttribute('href', '#library/gorm')

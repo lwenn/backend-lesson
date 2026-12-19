@@ -19,9 +19,9 @@ describe('课程与旧版链接', () => {
   it('保留 v3 的入口、章节和模块编号', () => {
     expect(new Set(modules.map((m) => m.slug)).size).toBe(modules.length)
     expect(modules.map((m) => m.chapters.length)).toEqual([
-      15, 15, 16, 24, 16, 12, 18, 20, 10, 12, 15, 12, 15, 10,
+      15, 15, 16, 24, 8, 16, 12, 18, 20, 10, 12, 15, 12, 15, 10,
     ])
-    expect(chapters).toHaveLength(210)
+    expect(chapters).toHaveLength(218)
     expect(labs).toHaveLength(30)
     expect(resolveRoute('#module/3').module?.slug).toBe('databases')
     expect(resolveRoute('#module/12').module?.slug).toBe('kubernetes')
